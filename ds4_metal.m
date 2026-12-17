@@ -26,6 +26,31 @@
 #include "ds4_gpu.h"
 #include "ds4_image.h"
 #include "ds4_metal_device.h"
+#include "omk_experts.h"
+
+static omk_experts_store g_omk_experts_store = { .fd = -1 };
+static int g_omk_experts_init_done = 0;
+
+static const omk_experts_store *ds4_metal_omk_experts_get(void) {
+    if (!g_omk_experts_init_done) {
+        g_omk_experts_init_done = 1;
+        const char *path = getenv("DS4_OMK_EXPERTS");
+        if (path && path[0]) {
+            if (omk_experts_open(&g_omk_experts_store, path)) {
+                fprintf(stderr,
+                        "ds4: OMKEXP01 contiguous expert store active: %s "
+                        "(%u layers x %u experts, %.2f MB/exp, 1-pread 4KB)\n",
+                        path,
+                        g_omk_experts_store.hdr.n_layers,
+                        g_omk_experts_store.hdr.n_experts,
+                        (double)g_omk_experts_store.hdr.slot_disk_bytes / 1e6);
+            } else {
+                fprintf(stderr, "ds4: WARNING failed to open DS4_OMK_EXPERTS=%s\n", path);
+            }
+        }
+    }
+    return g_omk_experts_store.fd >= 0 ? &g_omk_experts_store : NULL;
+}
 
 /*
  * Objective-C Metal glue for the C engine.
@@ -17146,27 +17171,57 @@ static ds4_gpu_stream_expert_cache_entry *ds4_gpu_stream_expert_cache_get_protec
     uint8_t *down_dst = (uint8_t *)[down_buf contents] + down_inner;
     if (!gate_dst || !up_dst || !down_dst) return NULL;
 
-    ds4_gpu_stream_expert_pread_task tasks[3] = {
-        {
-            .offset = gate_abs_offset,
-            .len = gate_expert_bytes,
-            .dst = gate_dst,
-        },
-        {
-            .offset = up_abs_offset,
-            .len = gate_expert_bytes,
-            .dst = up_dst,
-        },
-        {
-            .offset = down_abs_offset,
-            .len = down_expert_bytes,
-            .dst = down_dst,
-        },
-    };
     uint64_t read_bytes = 0;
     double read_ms = 0.0;
-    if (!ds4_gpu_stream_expert_pread_tasks(tasks, 3, &read_bytes, &read_ms)) {
-        return NULL;
+    const omk_experts_store *omk = ds4_metal_omk_experts_get();
+    if (omk && layer < omk->hdr.n_layers && expert < omk->hdr.n_experts &&
+        omk->hdr.gate_bytes == gate_expert_bytes &&
+        omk->hdr.down_bytes == down_expert_bytes) {
+        const double t0 = ds4_gpu_now_ms();
+        const bool contig = (up_dst == gate_dst + gate_expert_bytes &&
+                             down_dst == up_dst + gate_expert_bytes);
+        if (contig) {
+            if (!omk_experts_read_slot(omk, layer, expert, gate_dst, NULL, NULL, NULL)) {
+                return NULL;
+            }
+        } else {
+            uint8_t *tmp = NULL;
+            if (posix_memalign((void **)&tmp, 16384, (size_t)omk->hdr.slot_disk_bytes) != 0) {
+                return NULL;
+            }
+            uint8_t *gptr = NULL, *uptr = NULL, *dptr = NULL;
+            const bool ok = omk_experts_read_slot(omk, layer, expert, tmp, &gptr, &uptr, &dptr);
+            if (ok) {
+                memcpy(gate_dst, gptr, (size_t)gate_expert_bytes);
+                memcpy(up_dst, uptr, (size_t)gate_expert_bytes);
+                memcpy(down_dst, dptr, (size_t)down_expert_bytes);
+            }
+            free(tmp);
+            if (!ok) return NULL;
+        }
+        read_bytes = omk->hdr.slot_disk_bytes;
+        read_ms = ds4_gpu_now_ms() - t0;
+    } else {
+        ds4_gpu_stream_expert_pread_task tasks[3] = {
+            {
+                .offset = gate_abs_offset,
+                .len = gate_expert_bytes,
+                .dst = gate_dst,
+            },
+            {
+                .offset = up_abs_offset,
+                .len = gate_expert_bytes,
+                .dst = up_dst,
+            },
+            {
+                .offset = down_abs_offset,
+                .len = down_expert_bytes,
+                .dst = down_dst,
+            },
+        };
+        if (!ds4_gpu_stream_expert_pread_tasks(tasks, 3, &read_bytes, &read_ms)) {
+            return NULL;
+        }
     }
     ds4_gpu_stream_expert_cache_note_pread(layer, read_bytes, read_ms);
 
