@@ -5451,6 +5451,20 @@ static bool ds4_streaming_cacheable_expert_count(
     return true;
 }
 
+static bool ds41_low_mem_host(void) {
+    const char *env = getenv("DS4_V41_LOW_MEM");
+    if (env && env[0]) return env[0] != '0';
+    uint64_t mem = 0;
+#ifdef __APPLE__
+    size_t sz = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &sz, NULL, 0) != 0) mem = 0;
+#elif defined(__linux__)
+    long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && ps > 0) mem = (uint64_t)pages * (uint64_t)ps;
+#endif
+    return mem > 0 && mem <= (UINT64_C(36) << 30);
+}
+
 static bool ds4_streaming_prefill_headroom_bytes(
         const ds4_weights *weights,
         uint64_t          *bytes_out) {
@@ -5468,8 +5482,9 @@ static bool ds4_streaming_prefill_headroom_bytes(
     }
     (void)cacheable_experts;
     const uint32_t reserve_layers =
-        cacheable_layers < DS4_STREAMING_PREFILL_HEADROOM_LAYERS ?
-        cacheable_layers : DS4_STREAMING_PREFILL_HEADROOM_LAYERS;
+        (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 && ds41_low_mem_host()) ? 0u :
+        (cacheable_layers < DS4_STREAMING_PREFILL_HEADROOM_LAYERS ?
+         cacheable_layers : DS4_STREAMING_PREFILL_HEADROOM_LAYERS);
     if (per_expert_bytes > UINT64_MAX / (uint64_t)DS4_N_EXPERT) {
         return false;
     }
@@ -41302,6 +41317,15 @@ static bool ds41_dspark_capture(ds41_dspark *d, uint32_t layer, uint32_t pos,
                                 const ds4_gpu_tensor *residual, uint32_t rows);
 
 static uint32_t ds41_prefill_limit(uint32_t ctx) {
+    if (ds41_low_mem_host()) {
+        uint32_t chunk = 512u;
+        const char *env = getenv("DS4_V41_PREFILL_CHUNK");
+        if (env && env[0]) {
+            unsigned long v = strtoul(env, NULL, 10);
+            if (v >= 128ul && v <= 4096ul) chunk = (uint32_t)v;
+        }
+        return ctx < chunk ? ctx : chunk;
+    }
     const uint32_t limit = ctx < 8192u || getenv("DS4_METAL_DISABLE_V41_WIDE_CHUNK") ? 2048u :
         (ctx < 16384u || getenv("DS4_METAL_DISABLE_V41_8K_CHUNK")) ? 4096u : DS41_PREFILL_CAP;
     return ctx < limit ? ctx : limit;
@@ -41313,6 +41337,7 @@ static uint32_t ds41_carry_words(uint32_t width, uint32_t format, bool compact) 
 }
 
 static uint32_t ds41_carry_cap(uint32_t ctx) {
+    if (ds41_low_mem_host()) return 0u;
     const bool compact = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY");
     const uint64_t row_bytes = ((uint64_t)ds41_carry_words(DS4_N_HC * DS4_N_EMBD,
         DS4_V41_CARRY_BF16, compact) + DS4_N_HC + 24u + DS4_N_INDEXER_TOP_K +
@@ -74460,8 +74485,9 @@ static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bo
 
 #ifdef DS4_HAS_DEEPSEEK41_GPU
 static uint64_t ds41_memory_budget(uint64_t host, uint64_t recommended) {
-    const uint64_t budget = host / 8u * 7u;
-    return budget < recommended ? budget : recommended;
+    const uint64_t host_cap = (host / 8u) * 7u;
+    const uint64_t rec_cap = ds41_low_mem_host() ? ((recommended / 8u) * 7u) : recommended;
+    return host_cap < rec_cap ? host_cap : rec_cap;
 }
 
 static uint64_t ds41_fixed_memory(const ds4_engine *e, uint64_t weights, uint64_t graph) {
@@ -75285,6 +75311,13 @@ static int ds4_engine_open_internal(ds4_engine **out,
         }
     }
     if (opt->mtp_path && opt->mtp_path[0] &&
+        opt->distributed.role == DS4_DISTRIBUTED_NONE &&
+        e->ssd_streaming && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
+        ds41_low_mem_host() && !getenv("DS4_FORCE_DSPARK")) {
+        fprintf(stderr,
+                "ds4: skipping --mtp-model on low-memory streaming host "
+                "(set DS4_FORCE_DSPARK=1 to override)\n");
+    } else if (opt->mtp_path && opt->mtp_path[0] &&
         opt->distributed.role == DS4_DISTRIBUTED_NONE) {
         if (e->ssd_streaming && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) {
             fprintf(stderr, "ds4: --ssd-streaming is not compatible with --mtp-model yet\n");
