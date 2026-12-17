@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ds4_engram.h"
+#include "omk_engram_q4.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -125,8 +126,36 @@ fail: {
 
 void ds4_engram_table_close(ds4_engram_table *t) {
     if (!t) return;
-    if (t->fd >= 0) close(t->fd);
+    if (t->omk_q4) {
+        if (t->omk_owned) omk_engram_q4_close(t->omk_q4);
+    } else if (t->fd >= 0) {
+        close(t->fd);
+    }
     *t = (ds4_engram_table){.fd = -1};
+}
+
+bool ds4_engram_table_open_omk(ds4_engram_table tables[2], const char *bin_path,
+                               const char *prewarm_path, uint64_t lru_bytes) {
+    if (!tables || !bin_path || !bin_path[0]) {
+        errno = EINVAL;
+        return false;
+    }
+    tables[0] = (ds4_engram_table){.fd = -1};
+    tables[1] = (ds4_engram_table){.fd = -1};
+    omk_engram_q4 *q4 = omk_engram_q4_open(bin_path, lru_bytes);
+    if (!q4) return false;
+    if (prewarm_path && prewarm_path[0]) {
+        (void)omk_engram_q4_prewarm(q4, prewarm_path);
+    }
+    tables[0] = (ds4_engram_table){
+        .fd = -1, .offset = 0, .rows = omk_engram_q4_rows(q4, 0),
+        .omk_q4 = q4, .omk_layer = 0, .omk_owned = true,
+    };
+    tables[1] = (ds4_engram_table){
+        .fd = -1, .offset = 0, .rows = omk_engram_q4_rows(q4, 1),
+        .omk_q4 = q4, .omk_layer = 1, .omk_owned = false,
+    };
+    return true;
 }
 
 static bool read_row(int fd, uint64_t offset, uint8_t row[DS4_ENGRAM_ROW_BYTES]) {
@@ -174,7 +203,14 @@ static void init_engram_bf16(void) {
 
 bool ds4_engram_read(const ds4_engram_table *t, const uint32_t *rows,
                      size_t count, float *out) {
-    if (!t || t->fd < 0 || (count && (!rows || !out)) ||
+    if (!t) {
+        errno = EINVAL;
+        return false;
+    }
+    if (t->omk_q4) {
+        return omk_engram_q4_read(t->omk_q4, t->omk_layer, rows, count, out);
+    }
+    if (t->fd < 0 || (count && (!rows || !out)) ||
         count > SIZE_MAX / (DS4_ENGRAM_DIM * sizeof(*out))) {
         errno = EINVAL;
         return false;
@@ -262,7 +298,7 @@ static void *read_batch_thread(void *context) {
 
 bool ds4_engram_read_batch(const ds4_engram_table *t, const uint32_t *rows,
                            size_t tokens, size_t stride, float *out) {
-    if (!t || t->fd < 0 || (tokens && (!rows || !out || stride < DS4_ENGRAM_COLS)) ||
+    if (!t || (t->fd < 0 && !t->omk_q4) || (tokens && (!rows || !out || stride < DS4_ENGRAM_COLS)) ||
         tokens > SIZE_MAX / (DS4_ENGRAM_COLS * DS4_ENGRAM_DIM * sizeof(*out)) ||
         (tokens && tokens - 1 > (SIZE_MAX / sizeof(*rows) - DS4_ENGRAM_COLS) / stride)) {
         errno = EINVAL;
@@ -628,7 +664,7 @@ bool ds4_engram_reader_start(ds4_engram_reader *r,
     const ds4_engram_table tables[2], const uint32_t ids[2][DS4_ENGRAM_COLS], float *out) {
     if (!r || !tables || !ids || !out) { errno = EINVAL; return false; }
     for (unsigned t = 0; t < 2; t++) {
-        if (tables[t].fd < 0) { errno = EINVAL; return false; }
+        if (tables[t].fd < 0 && !tables[t].omk_q4) { errno = EINVAL; return false; }
         for (unsigned col = 0; col < DS4_ENGRAM_COLS; col++)
             if (ids[t][col] >= tables[t].rows) { errno = EINVAL; return false; }
     }

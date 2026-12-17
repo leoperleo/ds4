@@ -38,11 +38,20 @@ bool ds4_engram_hash(const ds4_engram_layout *layout,
                      const int *tokens, const uint8_t *mask, size_t count,
                      uint32_t *rows);
 
+struct omk_engram_q4;
+
 typedef struct {
     int fd;
     uint64_t offset;
     uint32_t rows;
+    struct omk_engram_q4 *omk_q4;
+    uint32_t omk_layer;
+    bool omk_owned;
 } ds4_engram_table;
+
+/* Open an external OMKENG01 Q4_0 Engram store for both layers (0 and 1). */
+bool ds4_engram_table_open_omk(ds4_engram_table tables[2], const char *bin_path,
+                               const char *prewarm_path, uint64_t lru_bytes);
 
 /* A separate uncached file descriptor, never an mmap or Metal model view.
  * Each GGUF I8 row is 256 E4M3 bytes followed by 8 original E8M0 scales. */

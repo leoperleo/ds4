@@ -41647,14 +41647,30 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
         !ds41_read_array(m, "deepseek41.engram.multipliers", GGUF_VALUE_UINT64, 8,
                          g->engram.multipliers, sizeof(g->engram.multipliers)) ||
         !ds4_engram_layout_valid(&g->engram)) goto fail;
+    const char *omk_engram_path = getenv("DS4_OMK_ENGRAM");
+    if (omk_engram_path && omk_engram_path[0]) {
+        uint64_t lru_bytes = UINT64_C(512) << 20;
+        const char *lru_env = getenv("DS4_OMK_ENGRAM_LRU_MB");
+        if (lru_env && lru_env[0]) {
+            unsigned long mb = strtoul(lru_env, NULL, 10);
+            if (mb <= 4096ul) lru_bytes = (uint64_t)mb << 20;
+        }
+        if (!ds4_engram_table_open_omk(g->table, omk_engram_path,
+                                       getenv("DS4_OMK_ENGRAM_PREWARM"), lru_bytes)) goto fail;
+        if (g->table[0].rows != g->engram.rows[0] || g->table[1].rows != g->engram.rows[1]) goto fail;
+        fprintf(stderr, "ds4: OMKENG01 Q4_0 Engram active: %s (LRU %llu MiB)\n",
+                omk_engram_path, (unsigned long long)(lru_bytes >> 20));
+    }
     for (uint32_t i = 0; i < 2; i++) {
         const uint32_t il = i ? 14u : 1u;
-        const ds4_tensor *table = required_tensorf(m, "blk.%u.engram_embd.weight", il);
-        if (!ds4_engram_table_open(&g->table[i], path, table->abs_offset, g->engram.rows[i])) goto fail;
-        struct stat weights_stat, rows_stat;
-        if (fstat(m->fd, &weights_stat) || fstat(g->table[i].fd, &rows_stat) ||
-            weights_stat.st_dev != rows_stat.st_dev || weights_stat.st_ino != rows_stat.st_ino)
-            goto fail;
+        if (!(omk_engram_path && omk_engram_path[0])) {
+            const ds4_tensor *table = required_tensorf(m, "blk.%u.engram_embd.weight", il);
+            if (!ds4_engram_table_open(&g->table[i], path, table->abs_offset, g->engram.rows[i])) goto fail;
+            struct stat weights_stat, rows_stat;
+            if (fstat(m->fd, &weights_stat) || fstat(g->table[i].fd, &rows_stat) ||
+                weights_stat.st_dev != rows_stat.st_dev || weights_stat.st_ino != rows_stat.st_ino)
+                goto fail;
+        }
         const uint64_t bytes = (uint64_t)DS4_N_EMBD * DS4_N_HC * 4;
         g->engram_q_norm[i] = ds4_gpu_tensor_alloc(bytes);
         g->engram_k_norm[i] = ds4_gpu_tensor_alloc(bytes);
@@ -42650,8 +42666,18 @@ static bool ds41_forecast_router(ds41_gpu_graph *g, const ds4_model *m,
 }
 #endif
 
+static uint32_t ds41_active_top_k(void) {
+    const char *env = getenv("DS4_DYNAMIC_TOPK");
+    if (!env || !env[0]) return DS4_N_EXPERT_USED;
+    unsigned long k = strtoul(env, NULL, 10);
+    if (k < 2ul) k = 2ul;
+    if (k > (unsigned long)DS4_N_EXPERT_USED) k = DS4_N_EXPERT_USED;
+    return (uint32_t)k;
+}
+
 static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
                            const ds4_layer_weights *l, uint32_t il, uint32_t token) {
+    const uint32_t top_k = ds41_active_top_k();
     const ds4_tensor *bias = ds41_image_at(g, g->pos) ? l->ffn_exp_probs_vl : l->ffn_exp_probs_b;
     if (!bias) return false;
 #ifdef __APPLE__
@@ -42666,7 +42692,7 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
           !getenv("DS4_METAL_DISABLE_IQ2_SELECTED_EXPERT_VIEWS")) ||
          (l->ffn_gate_exps->type == DS4_TENSOR_MXFP4 && l->ffn_down_exps->type == DS4_TENSOR_MXFP4 &&
           !getenv("DS4_METAL_DISABLE_MXFP4_SELECTED_EXPERT_VIEWS")));
-    const bool forecast = read_early && il + 1u < DS4_N_LAYER &&
+    const bool forecast = read_early && top_k == DS4_N_EXPERT_USED && il + 1u < DS4_N_LAYER &&
         ds41_forecast_router(g, m, l + 1, il + 1u);
 #endif
 #ifndef DS4_ROCM_BUILD
@@ -42678,7 +42704,7 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
 #ifdef __APPLE__
     const bool routed_one = !ds41_router_one_off() &&
         ds4_gpu_dsv41_router_one(g->selected, g->route_weights, g->route_probs, g->route_logits,
-            m->map, m->size, bias->abs_offset, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+            m->map, m->size, bias->abs_offset, DS4_N_EXPERT, top_k,
             DS4_EXPERT_WEIGHT_SCALE);
 #else
     const bool routed_one = false;
@@ -42686,7 +42712,7 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
     if (!routed_one &&
         !ds4_gpu_router_select_tensor(g->selected, g->route_weights, g->route_probs,
             m->map, m->size, bias->abs_offset, 0, 0, token,
-            DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, 0, 0, true, false,
+            DS4_N_EXPERT, top_k, DS4_EXPERT_WEIGHT_SCALE, 0, 0, true, false,
             g->route_logits)) return false;
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
 #ifndef __APPLE__
@@ -42695,7 +42721,7 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
     if (read_early) {
         const ds4_gpu_stream_expert_table table = ds41_expert_table(m, l, il);
         if (!ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
-                &table, g->selected, DS4_N_EXPERT_USED)) return false;
+                &table, g->selected, top_k)) return false;
 #ifdef __APPLE__
         /* Demand reads get first place in the SSD queue. Hint the next
          * layer while those reads and this layer's shared expert run. */
@@ -42810,7 +42836,7 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
          (shared_down && !(shared_split ? ds41_shared_down_half(g, m, l) : ds41_shared_down(g, m, l))))) return false;
     bool routed_ok;
     const ds4_gpu_tensor *selected = g->selected, *weights = g->route_weights;
-    uint32_t n_used = DS4_N_EXPERT_USED;
+    uint32_t n_used = ds41_active_top_k();
 #ifndef __APPLE__
     if (g->tp_world == 2) {
         routed_ok = ds4_gpu_routed_moe_batch_owned_tensor(routed, g->gate, g->up, g->mid, g->experts,
