@@ -386,6 +386,8 @@ static id<MTLComputePipelineState> g_get_rows_i32_pipeline;
 static id<MTLComputePipelineState> g_get_rows_q8_0_pipeline;
 static id<MTLComputePipelineState> g_get_rows_q4_0_pipeline;
 static id<MTLComputePipelineState> g_get_rows_q4_K_pipeline;
+static id<MTLComputePipelineState> g_get_rows_q5_K_pipeline;
+static id<MTLComputePipelineState> g_get_rows_q6_K_pipeline;
 static id<MTLComputePipelineState> g_repeat_f32_pipeline;
 static id<MTLComputePipelineState> g_concat_pipeline;
 static id<MTLComputePipelineState> g_cpy_f32_f32_pipeline;
@@ -7200,6 +7202,40 @@ int ds4_gpu_init(void) {
             return 0;
         }
 
+        fn = [library newFunctionWithName:@"kernel_get_rows_q5_K_f32"];
+        if (!fn) {
+            fprintf(stderr, "ds4: Metal kernel_get_rows_q5_K_f32 function not found\n");
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+
+        g_get_rows_q5_K_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!g_get_rows_q5_K_pipeline) {
+            fprintf(stderr, "ds4: Metal kernel_get_rows_q5_K_f32 pipeline failed: %s\n",
+                    [[error localizedDescription] UTF8String]);
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+
+        fn = [library newFunctionWithName:@"kernel_get_rows_q6_K_f32"];
+        if (!fn) {
+            fprintf(stderr, "ds4: Metal kernel_get_rows_q6_K_f32 function not found\n");
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+
+        g_get_rows_q6_K_pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!g_get_rows_q6_K_pipeline) {
+            fprintf(stderr, "ds4: Metal kernel_get_rows_q6_K_f32 pipeline failed: %s\n",
+                    [[error localizedDescription] UTF8String]);
+            g_queue = nil;
+            g_device = nil;
+            return 0;
+        }
+
         fn = [library newFunctionWithName:@"kernel_repeat_f32"];
         if (!fn) {
             fprintf(stderr, "ds4: Metal kernel_repeat_f32 function not found\n");
@@ -12009,6 +12045,8 @@ void ds4_gpu_cleanup(void) {
         g_get_rows_q8_0_pipeline = nil;
         g_get_rows_q4_0_pipeline = nil;
         g_get_rows_q4_K_pipeline = nil;
+        g_get_rows_q5_K_pipeline = nil;
+        g_get_rows_q6_K_pipeline = nil;
         g_repeat_f32_pipeline = nil;
         g_concat_pipeline = nil;
         g_cpy_f32_f32_pipeline = nil;
@@ -12393,6 +12431,14 @@ static int ds4_gpu_quant_row_bytes(
         if ((n_embd % 256u) != 0) return 0;
         *row_bytes_out = ((uint64_t)n_embd / 256u) * 144u;
         return 1;
+    case DS4_METAL_TENSOR_Q5_K:
+        if ((n_embd % 256u) != 0) return 0;
+        *row_bytes_out = ((uint64_t)n_embd / 256u) * 176u;
+        return 1;
+    case DS4_METAL_TENSOR_Q6_K:
+        if ((n_embd % 256u) != 0) return 0;
+        *row_bytes_out = ((uint64_t)n_embd / 256u) * 210u;
+        return 1;
     default:
         return 0;
     }
@@ -12523,6 +12569,12 @@ static int ds4_gpu_encode_get_rows_quant(
         block_width = 32u;
     } else if (weight_type == DS4_METAL_TENSOR_Q4_K) {
         pipeline = g_get_rows_q4_K_pipeline;
+        block_width = 256u;
+    } else if (weight_type == DS4_METAL_TENSOR_Q5_K) {
+        pipeline = g_get_rows_q5_K_pipeline;
+        block_width = 256u;
+    } else if (weight_type == DS4_METAL_TENSOR_Q6_K) {
+        pipeline = g_get_rows_q6_K_pipeline;
         block_width = 256u;
     }
     if (!pipeline || block_width == 0) return 0;
@@ -21116,28 +21168,33 @@ int ds4_gpu_matmul_q8_0_decode_mpp_model_view_tensor(
 }
 
 static const char *ds4_gpu_q4_mv_ext_name(uint32_t weight_type, int16_t r1ptg) {
-    const char *prefix = NULL;
-    if (weight_type == DS4_METAL_TENSOR_Q4_K) {
-        prefix = "kernel_mul_mv_ext_q4_K_f32_r1_";
-    } else if (weight_type == DS4_METAL_TENSOR_Q4_0) {
-        prefix = "kernel_mul_mv_ext_q4_0_f32_r1_";
-    } else {
-        return NULL;
-    }
-    switch (r1ptg) {
-    case 1: return weight_type == DS4_METAL_TENSOR_Q4_K ?
-        "kernel_mul_mv_ext_q4_K_f32_r1_1" : "kernel_mul_mv_ext_q4_0_f32_r1_1";
-    case 2: return weight_type == DS4_METAL_TENSOR_Q4_K ?
-        "kernel_mul_mv_ext_q4_K_f32_r1_2" : "kernel_mul_mv_ext_q4_0_f32_r1_2";
-    case 3: return weight_type == DS4_METAL_TENSOR_Q4_K ?
-        "kernel_mul_mv_ext_q4_K_f32_r1_3" : "kernel_mul_mv_ext_q4_0_f32_r1_3";
-    case 4: return weight_type == DS4_METAL_TENSOR_Q4_K ?
-        "kernel_mul_mv_ext_q4_K_f32_r1_4" : "kernel_mul_mv_ext_q4_0_f32_r1_4";
-    case 5: return weight_type == DS4_METAL_TENSOR_Q4_K ?
-        "kernel_mul_mv_ext_q4_K_f32_r1_5" : "kernel_mul_mv_ext_q4_0_f32_r1_5";
-    default:
-        (void)prefix;
-        return NULL;
+    static const char *const q4_0_names[5] = {
+        "kernel_mul_mv_ext_q4_0_f32_r1_1", "kernel_mul_mv_ext_q4_0_f32_r1_2",
+        "kernel_mul_mv_ext_q4_0_f32_r1_3", "kernel_mul_mv_ext_q4_0_f32_r1_4",
+        "kernel_mul_mv_ext_q4_0_f32_r1_5",
+    };
+    static const char *const q4_K_names[5] = {
+        "kernel_mul_mv_ext_q4_K_f32_r1_1", "kernel_mul_mv_ext_q4_K_f32_r1_2",
+        "kernel_mul_mv_ext_q4_K_f32_r1_3", "kernel_mul_mv_ext_q4_K_f32_r1_4",
+        "kernel_mul_mv_ext_q4_K_f32_r1_5",
+    };
+    static const char *const q5_K_names[5] = {
+        "kernel_mul_mv_ext_q5_K_f32_r1_1", "kernel_mul_mv_ext_q5_K_f32_r1_2",
+        "kernel_mul_mv_ext_q5_K_f32_r1_3", "kernel_mul_mv_ext_q5_K_f32_r1_4",
+        "kernel_mul_mv_ext_q5_K_f32_r1_5",
+    };
+    static const char *const q6_K_names[5] = {
+        "kernel_mul_mv_ext_q6_K_f32_r1_1", "kernel_mul_mv_ext_q6_K_f32_r1_2",
+        "kernel_mul_mv_ext_q6_K_f32_r1_3", "kernel_mul_mv_ext_q6_K_f32_r1_4",
+        "kernel_mul_mv_ext_q6_K_f32_r1_5",
+    };
+    if (r1ptg < 1 || r1ptg > 5) return NULL;
+    switch (weight_type) {
+    case DS4_METAL_TENSOR_Q4_0: return q4_0_names[r1ptg - 1];
+    case DS4_METAL_TENSOR_Q4_K: return q4_K_names[r1ptg - 1];
+    case DS4_METAL_TENSOR_Q5_K: return q5_K_names[r1ptg - 1];
+    case DS4_METAL_TENSOR_Q6_K: return q6_K_names[r1ptg - 1];
+    default: return NULL;
     }
 }
 
@@ -21145,6 +21202,8 @@ static const char *ds4_gpu_q4_mm_name(uint32_t weight_type) {
     switch (weight_type) {
     case DS4_METAL_TENSOR_Q4_0: return "kernel_mul_mm_q4_0_f32";
     case DS4_METAL_TENSOR_Q4_K: return "kernel_mul_mm_q4_K_f32";
+    case DS4_METAL_TENSOR_Q5_K: return "kernel_mul_mm_q5_K_f32";
+    case DS4_METAL_TENSOR_Q6_K: return "kernel_mul_mm_q6_K_f32";
     default: return NULL;
     }
 }
@@ -21159,6 +21218,16 @@ static const char *ds4_gpu_q4_nax_name(uint32_t weight_type, uint64_t tile_n) {
         return tile_n == 128u ? "kernel_mul_mm_q4_K_f32_nax_direct_rhs_n128" :
                tile_n == 64u  ? "kernel_mul_mm_q4_K_f32_nax_direct_rhs_n64" :
                                  "kernel_mul_mm_q4_K_f32_nax_direct_rhs";
+    }
+    if (weight_type == DS4_METAL_TENSOR_Q5_K) {
+        return tile_n == 128u ? "kernel_mul_mm_q5_K_f32_nax_direct_rhs_n128" :
+               tile_n == 64u  ? "kernel_mul_mm_q5_K_f32_nax_direct_rhs_n64" :
+                                 "kernel_mul_mm_q5_K_f32_nax_direct_rhs";
+    }
+    if (weight_type == DS4_METAL_TENSOR_Q6_K) {
+        return tile_n == 128u ? "kernel_mul_mm_q6_K_f32_nax_direct_rhs_n128" :
+               tile_n == 64u  ? "kernel_mul_mm_q6_K_f32_nax_direct_rhs_n64" :
+                                 "kernel_mul_mm_q6_K_f32_nax_direct_rhs";
     }
     return NULL;
 }
@@ -28355,6 +28424,12 @@ int ds4_gpu_matmul_quant_kslice_tensor(
     if (weight_type == DS4_METAL_TENSOR_Q4_K) {
         block_elems = 256u;
         block_bytes = 144u;
+    } else if (weight_type == DS4_METAL_TENSOR_Q5_K) {
+        block_elems = 256u;
+        block_bytes = 176u;
+    } else if (weight_type == DS4_METAL_TENSOR_Q6_K) {
+        block_elems = 256u;
+        block_bytes = 210u;
     } else if (weight_type == DS4_METAL_TENSOR_Q4_0) {
         block_elems = 32u;
         block_bytes = 18u;
@@ -28441,6 +28516,38 @@ int ds4_gpu_matmul_quant_kslice_tensor(
                 ds4_gpu_end_compute_encoder(cb, enc);
 
                 if (!ds4_gpu_finish_command_buffer(cb, owned, "Q4_K kslice matvec")) return 0;
+                return 1;
+            }
+        }
+
+        if ((k_cnt % 128u) == 0) {
+            const int16_t nsg = 2;
+            const int16_t nxpsg = ds4_gpu_mv_ext_nxpsg(k_cnt, 1u);
+            const char *fn_name = ds4_gpu_q4_mv_ext_name(weight_type, 1);
+            id<MTLComputePipelineState> pipeline =
+                fn_name ? ds4_gpu_get_mul_mv_ext_pipeline(fn_name, nsg, nxpsg) : nil;
+            if (pipeline) {
+                const int16_t nypsg = 32 / nxpsg;
+                const uint64_t r0ptg = (uint64_t)nypsg * (uint64_t)nsg;
+                const uint64_t w_skip = (k_off / block_elems) * block_bytes;
+                ds4_gpu_mul_mv_ext_args args =
+                    ds4_gpu_make_mv_ext_args(k_cnt, out_dim, 1u, row_bytes, row_bytes);
+
+                id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+                [enc setComputePipelineState:pipeline];
+                [enc setBytes:&args length:sizeof(args) atIndex:0];
+                [enc setBuffer:wbuf offset:(NSUInteger)(inner + w_skip) atIndex:1];
+                [enc setBuffer:xbuf
+                        offset:(NSUInteger)(ds4_gpu_tensor_offset(x) + x_elem_off * sizeof(float))
+                       atIndex:2];
+                [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + (NSUInteger)r0ptg - 1u) / (NSUInteger)r0ptg,
+                                                      1,
+                                                      1)
+                     threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
+                ds4_gpu_end_compute_encoder(cb, enc);
+
+                if (!ds4_gpu_finish_command_buffer(cb, owned, "quant kslice mul_mv_ext")) return 0;
                 return 1;
             }
         }
