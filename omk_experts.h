@@ -15,6 +15,15 @@
 #define OMK_EXPERTS_VERSION 1u
 #define OMK_EXPERTS_HEADER_BYTES 4096u
 
+/* Virtual offset space for external OMKEXP01 expert tensors (strictly < LLONG_MAX).
+ * part: 0 = gate, 1 = up, 2 = down. */
+#define OMK_VIRT_EXPERT_BASE   (UINT64_C(1) << 62)
+#define OMK_VIRT_PART_STRIDE   (UINT64_C(1) << 34)
+
+static inline uint64_t omk_experts_virt_base(uint32_t layer, uint32_t part) {
+    return OMK_VIRT_EXPERT_BASE + ((uint64_t)layer * 3u + (uint64_t)part) * OMK_VIRT_PART_STRIDE;
+}
+
 typedef struct {
     char     magic[8];          /* "OMKEXP01" */
     uint32_t version;           /* 1 */
@@ -50,6 +59,34 @@ typedef struct {
 /* Open and validate an OMKEXP01 experts.bin with F_NOCACHE on macOS. */
 bool omk_experts_open(omk_experts_store *st, const char *path);
 void omk_experts_close(omk_experts_store *st);
+
+static inline bool omk_experts_decode_virt(
+        const omk_experts_store *st,
+        uint64_t virt_offset,
+        uint64_t *disk_offset_out) {
+    if (!st || st->fd < 0 || !disk_offset_out || virt_offset < OMK_VIRT_EXPERT_BASE) {
+        return false;
+    }
+    const uint64_t rel = virt_offset - OMK_VIRT_EXPERT_BASE;
+    const uint64_t slot_idx = rel / OMK_VIRT_PART_STRIDE;
+    const uint64_t in_part = rel % OMK_VIRT_PART_STRIDE;
+    const uint32_t layer = (uint32_t)(slot_idx / 3u);
+    const uint32_t part = (uint32_t)(slot_idx % 3u);
+    if (layer >= st->hdr.n_layers) return false;
+    const uint64_t part_bytes = (part == 2u) ? st->hdr.down_bytes
+                              : (part == 1u) ? st->hdr.up_bytes : st->hdr.gate_bytes;
+    if (part_bytes == 0) return false;
+    const uint32_t expert = (uint32_t)(in_part / part_bytes);
+    const uint64_t rem = in_part % part_bytes;
+    if (expert >= st->hdr.n_experts) return false;
+    const uint64_t part_off = (part == 0u) ? 0u
+                            : (part == 1u) ? st->hdr.gate_bytes
+                            : (st->hdr.gate_bytes + st->hdr.up_bytes);
+    *disk_offset_out = st->hdr.data_offset +
+        ((uint64_t)layer * (uint64_t)st->hdr.n_experts + (uint64_t)expert) * st->hdr.slot_disk_bytes +
+        part_off + rem;
+    return true;
+}
 
 /* Compute exact byte offset of (layer, expert_id) in experts.bin. */
 uint64_t omk_experts_slot_offset(const omk_experts_store *st,

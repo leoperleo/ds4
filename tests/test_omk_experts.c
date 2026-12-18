@@ -92,6 +92,12 @@ static void test_synthetic_roundtrip(void) {
             assert(g == dst && u == dst + g_bytes && d == dst + g_bytes + u_bytes);
             const uint8_t *ref = filebuf + data_off + ((uint64_t)l * n_experts + e) * slot_bytes;
             assert(memcmp(dst, ref, (size_t)slot_bytes) == 0);
+            uint64_t dg = 0, du = 0, dd = 0;
+            assert(omk_experts_decode_virt(&st, omk_experts_virt_base(l, 0u) + (uint64_t)e * g_bytes, &dg));
+            assert(omk_experts_decode_virt(&st, omk_experts_virt_base(l, 1u) + (uint64_t)e * u_bytes, &du));
+            assert(omk_experts_decode_virt(&st, omk_experts_virt_base(l, 2u) + (uint64_t)e * d_bytes, &dd));
+            const uint64_t base_slot = omk_experts_slot_offset(&st, l, e);
+            assert(dg == base_slot && du == base_slot + g_bytes && dd == base_slot + g_bytes + u_bytes);
         }
     }
     assert(!omk_experts_read_slot(&st, n_layers, 0, dst, NULL, NULL, NULL));

@@ -14144,11 +14144,20 @@ static int ds4_gpu_stream_expert_pread_into(
         double   *ms_out) {
     if (read_bytes) *read_bytes = 0;
     if (ms_out) *ms_out = 0.0;
-    if (g_model_fd < 0 ||
+    int read_fd = g_model_fd;
+    uint64_t real_offset = offset;
+    if (offset >= OMK_VIRT_EXPERT_BASE) {
+        const omk_experts_store *omk = ds4_metal_omk_experts_get();
+        if (!omk || !omk_experts_decode_virt(omk, offset, &real_offset)) {
+            return 0;
+        }
+        read_fd = omk->fd;
+    }
+    if (read_fd < 0 ||
         !dst ||
         len == 0 ||
-        offset > (uint64_t)LLONG_MAX ||
-        len > (uint64_t)LLONG_MAX - offset) {
+        real_offset > (uint64_t)LLONG_MAX ||
+        len > (uint64_t)LLONG_MAX - real_offset) {
         return 0;
     }
 
@@ -14160,7 +14169,7 @@ static int ds4_gpu_stream_expert_pread_into(
         const size_t want = rem > (uint64_t)SSIZE_MAX ? (size_t)SSIZE_MAX : (size_t)rem;
         ssize_t nread;
         do {
-            nread = pread(g_model_fd, dst + pos, want, (off_t)(offset + pos));
+            nread = pread(read_fd, dst + pos, want, (off_t)(real_offset + pos));
         } while (nread < 0 && errno == EINTR);
         if (nread <= 0) {
             ok = 0;

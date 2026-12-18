@@ -51,6 +51,7 @@
 #include "ds4_distributed.h"
 #include "ds4_image.h"
 #include "ds4_engram.h"
+#include "omk_experts.h"
 #include "ds4_tp.h"
 #if !defined(DS4_NO_GPU)
 #define DS4_HAS_DEEPSEEK41_GPU 1
@@ -8229,9 +8230,60 @@ static void weights_bind_layer(ds4_layer_weights *l, const ds4_model *m, uint32_
     l->ffn_norm        = required_tensorf(m, "blk.%u.ffn_norm.weight", il);
     l->ffn_gate_inp    = required_tensorf(m, "blk.%u.ffn_gate_inp.weight", il);
     l->ffn_exp_probs_b = tensor_by_namef(m, "blk.%u.exp_probs_b.bias", il);
-    l->ffn_gate_exps   = required_tensorf(m, "blk.%u.ffn_gate_exps.weight", il);
-    l->ffn_up_exps     = required_tensorf(m, "blk.%u.ffn_up_exps.weight", il);
-    l->ffn_down_exps   = required_tensorf(m, "blk.%u.ffn_down_exps.weight", il);
+    l->ffn_gate_exps   = tensor_by_namef(m, "blk.%u.ffn_gate_exps.weight", il);
+    l->ffn_up_exps     = tensor_by_namef(m, "blk.%u.ffn_up_exps.weight", il);
+    l->ffn_down_exps   = tensor_by_namef(m, "blk.%u.ffn_down_exps.weight", il);
+    if ((!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps) &&
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 && il < 64u) {
+        const char *omk_path = getenv("DS4_OMK_EXPERTS");
+        if (omk_path && omk_path[0]) {
+            static omk_experts_header g_omk_bind_hdr;
+            static bool g_omk_bind_ok = false;
+            static ds4_tensor g_omk_ext_exps[64][3];
+            if (!g_omk_bind_ok) {
+                omk_experts_store tmp = { .fd = -1 };
+                if (omk_experts_open(&tmp, omk_path)) {
+                    g_omk_bind_hdr = tmp.hdr;
+                    g_omk_bind_ok = true;
+                    omk_experts_close(&tmp);
+                } else {
+                    ds4_die("failed to open DS4_OMK_EXPERTS while binding external experts");
+                }
+            }
+            const omk_experts_header *h = &g_omk_bind_hdr;
+            if (il >= h->n_layers || h->n_experts != DS4_N_EXPERT ||
+                h->hidden_dim != DS4_N_EMBD || h->inter_dim != DS4_N_FF_EXP) {
+                ds4_die("DS4_OMK_EXPERTS dimensions do not match core.gguf");
+            }
+            ds4_tensor *g = &g_omk_ext_exps[il][0];
+            ds4_tensor *u = &g_omk_ext_exps[il][1];
+            ds4_tensor *d = &g_omk_ext_exps[il][2];
+            *g = (ds4_tensor){
+                .name = { "omk.ffn_gate_exps", 17 }, .type = h->gate_type, .ndim = 3,
+                .dim = { DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT, 1 },
+                .bytes = (uint64_t)DS4_N_EXPERT * h->gate_bytes,
+                .abs_offset = omk_experts_virt_base(il, 0u),
+            };
+            *u = (ds4_tensor){
+                .name = { "omk.ffn_up_exps", 15 }, .type = h->up_type, .ndim = 3,
+                .dim = { DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT, 1 },
+                .bytes = (uint64_t)DS4_N_EXPERT * h->up_bytes,
+                .abs_offset = omk_experts_virt_base(il, 1u),
+            };
+            *d = (ds4_tensor){
+                .name = { "omk.ffn_down_exps", 17 }, .type = h->down_type, .ndim = 3,
+                .dim = { DS4_N_FF_EXP, DS4_N_EMBD, DS4_N_EXPERT, 1 },
+                .bytes = (uint64_t)DS4_N_EXPERT * h->down_bytes,
+                .abs_offset = omk_experts_virt_base(il, 2u),
+            };
+            l->ffn_gate_exps = g;
+            l->ffn_up_exps   = u;
+            l->ffn_down_exps = d;
+        }
+    }
+    if (!l->ffn_gate_exps) l->ffn_gate_exps = required_tensorf(m, "blk.%u.ffn_gate_exps.weight", il);
+    if (!l->ffn_up_exps)   l->ffn_up_exps   = required_tensorf(m, "blk.%u.ffn_up_exps.weight", il);
+    if (!l->ffn_down_exps) l->ffn_down_exps = required_tensorf(m, "blk.%u.ffn_down_exps.weight", il);
     l->ffn_gate_shexp  = required_tensorf(m, "blk.%u.ffn_gate_shexp.weight", il);
     l->ffn_up_shexp    = required_tensorf(m, "blk.%u.ffn_up_shexp.weight", il);
     l->ffn_down_shexp  = required_tensorf(m, "blk.%u.ffn_down_shexp.weight", il);
