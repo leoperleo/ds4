@@ -7250,10 +7250,13 @@ static void config_validate_deepseek41_model(const ds4_model *m) {
     config_expect_u32_array(m, "deepseek41.engram.rows", rows, 2);
     config_expect_u32_array(m, "deepseek41.compress_ratios", g_ds4_compress_ratios,
                             DS4_N_LAYER);
-    for (uint32_t i = 0; i < 2; i++) {
-        ds4_tensor *t = required_tensorf(m, "blk.%u.engram_embd.weight", engram[i]);
-        tensor_expect_layout(t, DS4_TENSOR_I8, 2, 264, rows[i], 0);
-        if (t->abs_offset < m->size) ds4_die("Engram table is still mapped");
+    const char *omk_engram_env = getenv("DS4_OMK_ENGRAM");
+    if (!(omk_engram_env && omk_engram_env[0])) {
+        for (uint32_t i = 0; i < 2; i++) {
+            ds4_tensor *t = required_tensorf(m, "blk.%u.engram_embd.weight", engram[i]);
+            tensor_expect_layout(t, DS4_TENSOR_I8, 2, 264, rows[i], 0);
+            if (t->abs_offset < m->size) ds4_die("Engram table is still mapped");
+        }
     }
 }
 
@@ -8400,6 +8403,7 @@ static uint32_t model_map_q4_pro_group_views(void) {
 
 static void model_map_span_vec_include_one(ds4_model_map_span_vec *spans, const ds4_tensor *t) {
     if (!t || t->bytes == 0) return;
+    if (t->abs_offset >= OMK_VIRT_EXPERT_BASE) return;
     const uint64_t q4_isolated_min_bytes = 2ull * 1024ull * 1024ull * 1024ull;
     const uint32_t q4_pro_group_views = model_map_q4_pro_group_views();
     if (t->type == DS4_TENSOR_Q4_K &&
@@ -41641,7 +41645,9 @@ static void ds41_narrow_resident(const ds4_model *m, const ds4_weights *w);
 static void ds41_engram_warm(const ds4_model *m, const char *path, uint64_t graph_bytes) {
     static ds4_engram_warm *warm;
     static bool tried;
-    if (tried || getenv("DS4_DISABLE_V41_ENGRAM_WARM")) return;
+    const char *omk_engram_env = getenv("DS4_OMK_ENGRAM");
+    if (tried || getenv("DS4_DISABLE_V41_ENGRAM_WARM") ||
+        (omk_engram_env && omk_engram_env[0])) return;
     tried = true;
     const ds4_tensor *first = required_tensorf(m, "blk.%u.engram_embd.weight", 1u);
     const ds4_tensor *last = required_tensorf(m, "blk.%u.engram_embd.weight", 14u);
@@ -42766,6 +42772,25 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
             m->map, m->size, bias->abs_offset, 0, 0, token,
             DS4_N_EXPERT, top_k, DS4_EXPERT_WEIGHT_SCALE, 0, 0, true, false,
             g->route_logits)) return false;
+#ifdef __APPLE__
+    if (top_k < DS4_N_EXPERT_USED) {
+        /* Pad unused slots with slot 0 (zero weight) so 6-slot streaming kernels
+         * remain active with zero extra SSD reads for disabled slots. */
+        int32_t ids[DS4_N_EXPERT_USED];
+        float wts[DS4_N_EXPERT_USED];
+        const bool had_batch = ds4_gpu_commands_active() != 0;
+        if (had_batch && !ds4_gpu_end_commands()) return false;
+        if (!ds4_gpu_tensor_read(g->selected, 0, ids, (uint64_t)top_k * sizeof(ids[0])) ||
+            !ds4_gpu_tensor_read(g->route_weights, 0, wts, (uint64_t)top_k * sizeof(wts[0]))) return false;
+        for (uint32_t s = top_k; s < DS4_N_EXPERT_USED; s++) {
+            ids[s] = ids[0];
+            wts[s] = 0.0f;
+        }
+        if (!ds4_gpu_tensor_write(g->selected, 0, ids, (uint64_t)DS4_N_EXPERT_USED * sizeof(ids[0])) ||
+            !ds4_gpu_tensor_write(g->route_weights, 0, wts, (uint64_t)DS4_N_EXPERT_USED * sizeof(wts[0]))) return false;
+        if (had_batch && !ds4_gpu_begin_commands()) return false;
+    }
+#endif
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
 #ifndef __APPLE__
     const bool read_early = g->streaming;
@@ -42773,7 +42798,7 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
     if (read_early) {
         const ds4_gpu_stream_expert_table table = ds41_expert_table(m, l, il);
         if (!ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
-                &table, g->selected, top_k)) return false;
+                &table, g->selected, DS4_N_EXPERT_USED)) return false;
 #ifdef __APPLE__
         /* Demand reads get first place in the SSD queue. Hint the next
          * layer while those reads and this layer's shared expert run. */
@@ -42888,7 +42913,7 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
          (shared_down && !(shared_split ? ds41_shared_down_half(g, m, l) : ds41_shared_down(g, m, l))))) return false;
     bool routed_ok;
     const ds4_gpu_tensor *selected = g->selected, *weights = g->route_weights;
-    uint32_t n_used = ds41_active_top_k();
+    uint32_t n_used = DS4_N_EXPERT_USED;
 #ifndef __APPLE__
     if (g->tp_world == 2) {
         routed_ok = ds4_gpu_routed_moe_batch_owned_tensor(routed, g->gate, g->up, g->mid, g->experts,
@@ -74675,6 +74700,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->cuda_tensor_parallel = opt->cuda_tensor_parallel;
     e->glm_tp_token_prefill = opt->tp.glm_token_prefill;
     e->ssd_streaming = opt->ssd_streaming;
+    const char *omk_experts_env = getenv("DS4_OMK_EXPERTS");
+    if (!e->ssd_streaming && !opt->inspect_only && omk_experts_env && omk_experts_env[0]) {
+        e->ssd_streaming = true;
+        fprintf(stderr, "ds4: DS4_OMK_EXPERTS active; enabling --ssd-streaming automatically\n");
+    }
     e->ssd_streaming_cold = opt->ssd_streaming_cold;
     e->ssd_streaming_full_layers_set = opt->ssd_streaming_full_layers_set;
     e->distributed = opt->distributed;

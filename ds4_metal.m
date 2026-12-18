@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <sys/uio.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <objc/runtime.h>
@@ -29,17 +30,16 @@
 #include "omk_experts.h"
 
 static omk_experts_store g_omk_experts_store = { .fd = -1 };
-static int g_omk_experts_init_done = 0;
 
 static const omk_experts_store *ds4_metal_omk_experts_get(void) {
-    if (!g_omk_experts_init_done) {
-        g_omk_experts_init_done = 1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *path = getenv("DS4_OMK_EXPERTS");
         if (path && path[0]) {
             if (omk_experts_open(&g_omk_experts_store, path)) {
                 fprintf(stderr,
                         "ds4: OMKEXP01 contiguous expert store active: %s "
-                        "(%u layers x %u experts, %.2f MB/exp, 1-pread 4KB)\n",
+                        "(%u layers x %u experts, %.2f MB/exp, 1-preadv 4KB)\n",
                         path,
                         g_omk_experts_store.hdr.n_layers,
                         g_omk_experts_store.hdr.n_experts,
@@ -48,8 +48,49 @@ static const omk_experts_store *ds4_metal_omk_experts_get(void) {
                 fprintf(stderr, "ds4: WARNING failed to open DS4_OMK_EXPERTS=%s\n", path);
             }
         }
-    }
+    });
     return g_omk_experts_store.fd >= 0 ? &g_omk_experts_store : NULL;
+}
+
+static int ds4_gpu_omk_preadv_slot(
+        int       fd,
+        uint64_t  slot_off,
+        uint8_t  *gate_dst, uint64_t gate_len,
+        uint8_t  *up_dst,   uint64_t up_len,
+        uint8_t  *down_dst, uint64_t down_len,
+        uint64_t *read_bytes) {
+    struct iovec iov[3] = {
+        { .iov_base = gate_dst, .iov_len = (size_t)gate_len },
+        { .iov_base = up_dst,   .iov_len = (size_t)up_len   },
+        { .iov_base = down_dst, .iov_len = (size_t)down_len },
+    };
+    const uint64_t total = gate_len + up_len + down_len;
+    uint64_t done = 0;
+    int idx = 0;
+    while (done < total) {
+        ssize_t n;
+        do {
+            n = preadv(fd, &iov[idx], 3 - idx, (off_t)(slot_off + done));
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) {
+            if (read_bytes) *read_bytes = done;
+            return 0;
+        }
+        uint64_t adv = (uint64_t)n;
+        done += adv;
+        while (idx < 3 && adv > 0) {
+            if (adv >= (uint64_t)iov[idx].iov_len) {
+                adv -= (uint64_t)iov[idx].iov_len;
+                idx++;
+            } else {
+                iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + adv;
+                iov[idx].iov_len -= (size_t)adv;
+                adv = 0;
+            }
+        }
+    }
+    if (read_bytes) *read_bytes = done;
+    return 1;
 }
 
 /*
@@ -13348,7 +13389,8 @@ static id<MTLBuffer> ds4_gpu_wrap_model_range(
         uint64_t    len,
         uint64_t   *inner_offset) {
     (void)model_map;
-    if (model_size == 0 || offset > model_size || len > model_size - offset) {
+    if (model_size == 0 ||
+        (offset < OMK_VIRT_EXPERT_BASE && (offset > model_size || len > model_size - offset))) {
         fprintf(stderr, "ds4: Metal model range is outside the mapped model\n");
         return nil;
     }
@@ -13932,11 +13974,15 @@ struct ds4_gpu_stream_layers {
 static bool ds4_gpu_stream_layers_read(ds4_gpu_stream_layers *s,
                                         const ds4_gpu_stream_expert_table *t,
                                         const bool *wanted) {
+    const bool is_omk = t->gate_offset >= OMK_VIRT_EXPERT_BASE;
+    const omk_experts_store *omk = is_omk ? ds4_metal_omk_experts_get() : NULL;
+    if (is_omk && !omk) return false;
     if (t->model_map != g_model_map_ptr || t->model_size != g_model_map_size ||
         t->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         t->n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
-        !t->n_total_expert || t->gate_expert_bytes > t->model_size / t->n_total_expert ||
-        t->down_expert_bytes > t->model_size / t->n_total_expert) return false;
+        !t->n_total_expert) return false;
+    if (!is_omk && (t->gate_expert_bytes > t->model_size / t->n_total_expert ||
+        t->down_expert_bytes > t->model_size / t->n_total_expert)) return false;
     s->current = *t;
     s->offsets[0] = t->gate_offset;
     s->offsets[1] = t->up_offset;
@@ -13944,7 +13990,7 @@ static bool ds4_gpu_stream_layers_read(ds4_gpu_stream_layers *s,
     ds4_gpu_tensor **slot = s->slot[t->layer % 2];
     for (unsigned j = 0; j < 3; j++) {
         const uint64_t bytes = (j == 2 ? t->down_expert_bytes : t->gate_expert_bytes) * t->n_total_expert;
-        if (s->bytes[j] != bytes || s->offsets[j] > t->model_size - bytes) return false;
+        if (s->bytes[j] != bytes || (!is_omk && s->offsets[j] > t->model_size - bytes)) return false;
     }
 
     /* A follow-up prompt can reuse the decoder's live experts. Check all
@@ -13962,27 +14008,44 @@ static bool ds4_gpu_stream_layers_read(ds4_gpu_stream_layers *s,
         else s->miss[misses++] = e;
     }
 
-    /* Stripe a cold layer in 1 MiB reads. For a warm layer, read only the
-     * missing experts, directly into their original positions. */
+    /* Stripe a cold layer in 1 MiB reads. For a warm layer (or contiguous
+     * OMKEXP01 slots), read only the missing experts directly into position. */
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    const bool stripe = misses == total;
+    const bool stripe = !is_omk && misses == total;
     if (s->profile) {
         memset(s->read_ms, 0, sizeof(s->read_ms));
         s->start_ms = ds4_gpu_now_ms();
     }
     for (uint32_t i = 0; misses && i < s->threads; i++) {
         dispatch_group_async(s->readers, q, ^{
-            for (unsigned j = 0; j < 3; j++) {
-                uint8_t *dst = ds4_gpu_tensor_contents(slot[j]);
-                const uint64_t chunk = stripe ? 1u << 20 : s->bytes[j] / total;
-                const uint64_t count = stripe ? (s->bytes[j] + chunk - 1) / chunk : misses;
-                for (uint64_t k = i; k < count; k += s->threads) {
-                    const uint64_t off = (stripe ? k : s->miss[k]) * chunk;
-                    const uint64_t left = s->bytes[j] - off;
-                    const size_t n = left < chunk ? (size_t)left : chunk;
-                    if (!ds4_gpu_pread_full(s->fd, dst + off, n, s->offsets[j] + off)) {
+            if (is_omk) {
+                uint8_t *g_dst = ds4_gpu_tensor_contents(slot[0]);
+                uint8_t *u_dst = ds4_gpu_tensor_contents(slot[1]);
+                uint8_t *d_dst = ds4_gpu_tensor_contents(slot[2]);
+                for (uint64_t k = i; k < misses; k += s->threads) {
+                    const uint32_t e = s->miss[k];
+                    const uint64_t slot_off = omk_experts_slot_offset(omk, t->layer, e);
+                    if (!ds4_gpu_omk_preadv_slot(omk->fd, slot_off,
+                            g_dst + gate * e, gate,
+                            u_dst + gate * e, gate,
+                            d_dst + down * e, down, NULL)) {
                         __atomic_store_n(&s->failed, 1, __ATOMIC_RELAXED);
                         return;
+                    }
+                }
+            } else {
+                for (unsigned j = 0; j < 3; j++) {
+                    uint8_t *dst = ds4_gpu_tensor_contents(slot[j]);
+                    const uint64_t chunk = stripe ? 1u << 20 : s->bytes[j] / total;
+                    const uint64_t count = stripe ? (s->bytes[j] + chunk - 1) / chunk : misses;
+                    for (uint64_t k = i; k < count; k += s->threads) {
+                        const uint64_t off = (stripe ? k : s->miss[k]) * chunk;
+                        const uint64_t left = s->bytes[j] - off;
+                        const size_t n = left < chunk ? (size_t)left : chunk;
+                        if (!ds4_gpu_pread_full(s->fd, dst + off, n, s->offsets[j] + off)) {
+                            __atomic_store_n(&s->failed, 1, __ATOMIC_RELAXED);
+                            return;
+                        }
                     }
                 }
             }
@@ -14026,7 +14089,8 @@ ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
         int fd, uint64_t reserve, uint32_t readers, uint32_t lookahead) {
     /* A reduced cache budget may not include two complete layers. In that
      * case the caller retains the mmap path, as it does on allocation failure. */
-    if (!t || !g_ssd_streaming_mode || fd < 0 || !readers || readers > 16 ||
+    const bool is_omk = t && t->gate_offset >= OMK_VIRT_EXPERT_BASE;
+    if (!t || !g_ssd_streaming_mode || (!is_omk && fd < 0) || !readers || readers > 16 ||
         g_model_view_count > DS4_METAL_MAX_MODEL_VIEWS - 3u ||
         !t->n_total_expert || !t->gate_expert_bytes || !t->down_expert_bytes) return NULL;
     const uint64_t limit = reserve / 2u / t->n_total_expert;
@@ -14420,6 +14484,65 @@ static int ds4_gpu_stream_expert_pread_tasks(
     if (total_bytes) *total_bytes = 0;
     if (wall_ms) *wall_ms = 0.0;
     if (!tasks || n_tasks == 0) return 1;
+
+    /* Coalesce contiguous OMKEXP01 (gate, up, down) triplets into 1 preadv/expert. */
+    if (n_tasks >= 3u && (n_tasks % 3u) == 0u && tasks[0].offset >= OMK_VIRT_EXPERT_BASE) {
+        const omk_experts_store *omk = ds4_metal_omk_experts_get();
+        if (omk) {
+            const uint32_t n_triplets = n_tasks / 3u;
+            bool all_triplets = true;
+            for (uint32_t k = 0; k < n_triplets; k++) {
+                uint64_t r0 = 0, r1 = 0, r2 = 0;
+                const ds4_gpu_stream_expert_pread_task *t0 = &tasks[3u * k + 0u];
+                const ds4_gpu_stream_expert_pread_task *t1 = &tasks[3u * k + 1u];
+                const ds4_gpu_stream_expert_pread_task *t2 = &tasks[3u * k + 2u];
+                if (!omk_experts_decode_virt(omk, t0->offset, &r0) ||
+                    !omk_experts_decode_virt(omk, t1->offset, &r1) ||
+                    !omk_experts_decode_virt(omk, t2->offset, &r2) ||
+                    r1 != r0 + t0->len || r2 != r1 + t1->len ||
+                    !t0->dst || !t1->dst || !t2->dst) {
+                    all_triplets = false;
+                    break;
+                }
+            }
+            if (all_triplets) {
+                const double t0_ms = ds4_gpu_now_ms();
+                dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                dispatch_apply(n_triplets, q, ^(size_t k) {
+                    ds4_gpu_stream_expert_pread_task *ta = &tasks[3u * k + 0u];
+                    ds4_gpu_stream_expert_pread_task *tb = &tasks[3u * k + 1u];
+                    ds4_gpu_stream_expert_pread_task *tc = &tasks[3u * k + 2u];
+                    uint64_t slot_off = 0;
+                    (void)omk_experts_decode_virt(omk, ta->offset, &slot_off);
+                    const double s0 = ds4_gpu_now_ms();
+                    uint64_t rb = 0;
+                    const int rok = ds4_gpu_omk_preadv_slot(
+                        omk->fd, slot_off,
+                        ta->dst, ta->len,
+                        tb->dst, tb->len,
+                        tc->dst, tc->len, &rb);
+                    const double dt_one = ds4_gpu_now_ms() - s0;
+                    ta->ok = tb->ok = tc->ok = rok;
+                    ta->read_bytes = rok ? ta->len : 0;
+                    tb->read_bytes = rok ? tb->len : 0;
+                    tc->read_bytes = rok ? tc->len : 0;
+                    ta->ms = dt_one;
+                    tb->ms = 0.0;
+                    tc->ms = 0.0;
+                });
+                const double dt = ds4_gpu_now_ms() - t0_ms;
+                int ok = 1;
+                uint64_t bytes = 0;
+                for (uint32_t i = 0; i < n_tasks; i++) {
+                    if (!tasks[i].ok) ok = 0;
+                    bytes += tasks[i].read_bytes;
+                }
+                if (total_bytes) *total_bytes = bytes;
+                if (wall_ms) *wall_ms = dt;
+                return ok;
+            }
+        }
+    }
 
     const uint32_t n_workers =
         ds4_gpu_stream_expert_pread_thread_count(n_tasks);
@@ -15625,6 +15748,7 @@ static int ds4_gpu_stream_full_expert_addr_table_prepare(
         return 0;
     }
 
+    if (gate_abs_offset >= OMK_VIRT_EXPERT_BASE) return 0;
     const uint64_t gate_tensor_bytes = (uint64_t)n_total_expert * gate_expert_bytes;
     const uint64_t down_tensor_bytes = (uint64_t)n_total_expert * down_expert_bytes;
     if (gate_abs_offset > model_size ||
@@ -17468,16 +17592,28 @@ void ds4_gpu_dsv41_hint_experts(const ds4_gpu_stream_expert_table *table,
     static dispatch_semaphore_t idle;
     dispatch_once(&once, ^{ idle = dispatch_semaphore_create(1); });
     if (dispatch_semaphore_wait(idle, DISPATCH_TIME_NOW) != 0) return;
-    const int fd = fcntl(g_model_fd, F_DUPFD_CLOEXEC, 0);
+    const bool is_omk = table->gate_offset >= OMK_VIRT_EXPERT_BASE;
+    const omk_experts_store *omk = is_omk ? ds4_metal_omk_experts_get() : NULL;
+    const int src_fd = is_omk ? (omk ? omk->fd : -1) : g_model_fd;
+    const int fd = src_fd >= 0 ? fcntl(src_fd, F_DUPFD_CLOEXEC, 0) : -1;
     if (fd < 0) { dispatch_semaphore_signal(idle); return; }
     const uint64_t gate = table->gate_offset, up = table->up_offset, down = table->down_offset;
     const uint64_t gate_bytes = table->gate_expert_bytes, down_bytes = table->down_expert_bytes;
+    const uint32_t layer_id = table->layer;
+    const omk_experts_header omk_hdr = omk ? omk->hdr : (omk_experts_header){0};
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         for (uint32_t i = 0; i < cold.count; i++) {
             const uint32_t e = cold.id[i];
-            ds4_gpu_advise_file_range(fd, gate + e * gate_bytes, gate_bytes);
-            ds4_gpu_advise_file_range(fd, up + e * gate_bytes, gate_bytes);
-            ds4_gpu_advise_file_range(fd, down + e * down_bytes, down_bytes);
+            if (is_omk) {
+                const uint64_t slot_off = omk_hdr.data_offset +
+                    ((uint64_t)layer_id * (uint64_t)omk_hdr.n_experts + (uint64_t)e) *
+                    omk_hdr.slot_disk_bytes;
+                ds4_gpu_advise_file_range(fd, slot_off, omk_hdr.slot_disk_bytes);
+            } else {
+                ds4_gpu_advise_file_range(fd, gate + e * gate_bytes, gate_bytes);
+                ds4_gpu_advise_file_range(fd, up + e * gate_bytes, gate_bytes);
+                ds4_gpu_advise_file_range(fd, down + e * down_bytes, down_bytes);
+            }
         }
         close(fd);
         dispatch_semaphore_signal(idle);
@@ -19489,6 +19625,7 @@ int ds4_gpu_preload_q4_expert_tables(const void *model_map, uint64_t model_size,
         return 0;
     }
 
+    if (gate_offset >= OMK_VIRT_EXPERT_BASE) return 1;
     const uint64_t gate_tensor_bytes = (uint64_t)n_total_expert * gate_expert_bytes;
     const uint64_t down_tensor_bytes = (uint64_t)n_total_expert * down_expert_bytes;
     const bool address_auto =
