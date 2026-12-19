@@ -74700,9 +74700,14 @@ static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bo
 #endif
 
 #ifdef DS4_HAS_DEEPSEEK41_GPU
+/* On low-memory hosts the budget keeps 1/8 of the GPU working set free.
+ * DS4_V41_FULL_WORKING_SET=1 gives V4.1 the whole working set macOS grants
+ * (recommendedMaxWorkingSetSize, still capped at 7/8 of the RAM): a dedicated
+ * 32 GB machine then runs with 25 GiB instead of 21.8 GiB. */
 static uint64_t ds41_memory_budget(uint64_t host, uint64_t recommended) {
     const uint64_t host_cap = (host / 8u) * 7u;
-    const uint64_t rec_cap = ds41_low_mem_host() ? ((recommended / 8u) * 7u) : recommended;
+    const bool keep_margin = ds41_low_mem_host() && getenv("DS4_V41_FULL_WORKING_SET") == NULL;
+    const uint64_t rec_cap = keep_margin ? ((recommended / 8u) * 7u) : recommended;
     return host_cap < rec_cap ? host_cap : rec_cap;
 }
 
