@@ -1694,6 +1694,7 @@ static int ds4_gpu_wait_pending_command_buffers(const char *label) {
 
 static double g_batch_cb_created_ms;
 static double ds4_gpu_now_ms(void);
+static void ds4_gpu_clock_hold_note_batch(void);
 static void ds4_gpu_queue_keepalive_start(void);
 static void ds4_gpu_queue_keepalive_stop_thread(void);
 static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, const char *label) {
@@ -9824,6 +9825,7 @@ int ds4_gpu_begin_commands(void) {
         ds4_gpu_device_is_pre_m5_apple_silicon() &&
         getenv("DS4_METAL_DISABLE_PRE_M5_HEAD_RMS_ROPE_PIPELINE_STATIC") == NULL;
     g_batch_cb_created_ms = ds4_gpu_now_ms();
+    ds4_gpu_clock_hold_note_batch();
     g_batch_cb = ds4_gpu_new_command_buffer();
     g_batch_has_work = NO;
     if (g_batch_cb) ds4_gpu_stream_expert_cache_note_batch_created();
@@ -9851,6 +9853,7 @@ int ds4_gpu_flush_commands(void) {
     [cb commit];
     [g_pending_cbs addObject:cb];
     ds4_gpu_stream_expert_cache_note_batch_committed();
+    ds4_gpu_clock_hold_note_batch();
 
     g_batch_cb = ds4_gpu_new_command_buffer();
     g_batch_has_work = NO;
@@ -10920,6 +10923,28 @@ static uint32_t ds4_gpu_tp_keepalive_tgs_from_env(void) {
     return ka_tgs;
 }
 
+/* One keep-alive spin (kernel_dsv4_tp_keepalive) on its own queue: ALU-only
+ * work that keeps Apple GPU clocks up while the host waits between command
+ * batches. Shared by the TP keep-alive and the single-host clock hold. */
+static void ds4_gpu_keepalive_spin(id<MTLCommandQueue> queue,
+                                   id<MTLComputePipelineState> pipeline,
+                                   id<MTLBuffer> buffer,
+                                   uint32_t iters,
+                                   uint32_t tgs) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pipeline];
+        [enc setBuffer:buffer offset:0 atIndex:0];
+        [enc setBytes:&iters length:sizeof(iters) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)tgs, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+}
+
 static void *ds4_gpu_tp_keepalive_thread(void *arg) {
     (void)arg;
     /* Swept on the M5 Max pair: too few iterations lets clocks sag.  Current
@@ -10944,20 +10969,89 @@ static void *ds4_gpu_tp_keepalive_thread(void *arg) {
             usleep(200);
             continue;
         }
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [g_tp_keepalive_queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pipeline];
-            [enc setBuffer:g_tp_keepalive_buffer offset:0 atIndex:0];
-            [enc setBytes:&iters length:sizeof(iters) atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)ka_tgs, 1, 1)
-                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-        }
+        ds4_gpu_keepalive_spin(g_tp_keepalive_queue, pipeline, g_tp_keepalive_buffer, iters, ka_tgs);
     }
     return NULL;
+}
+
+/* Single-host clock hold. SSD-streamed decode waits on the host at every
+ * layer (routing readback, expert reads and binds), and in those gaps macOS
+ * lowers the GPU clock: on an M2 Pro the same routed-MoE work ran 2.6x slower
+ * with 0.5-2 ms idle gaps between calls, and V4.1 decode GPU time per token
+ * fell from 256 to 113 ms with the GPU kept busy. While command batches keep
+ * arriving, a thread queues keep-alive spins on its own queue; after
+ * DS4_GPU_CLOCK_HOLD_IDLE_MS without a batch it sleeps until the next one.
+ * Off with DS4_METAL_DISABLE_CLOCK_HOLD; never while the TP keep-alive runs. */
+enum { DS4_GPU_CLOCK_HOLD_IDLE_MS = 100 };
+static id<MTLCommandQueue> g_clock_hold_queue;
+static id<MTLBuffer> g_clock_hold_buffer;
+static pthread_t g_clock_hold_thread;
+static pthread_mutex_t g_clock_hold_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_clock_hold_cond = PTHREAD_COND_INITIALIZER;
+static int g_clock_hold_running, g_clock_hold_failed, g_clock_hold_stop, g_clock_hold_sleeping;
+static double g_clock_hold_last_ms;
+
+static void *ds4_gpu_clock_hold_thread_fn(void *arg) {
+    (void)arg;
+    id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_dsv4_tp_keepalive");
+    if (!pipeline) return NULL;
+    /* ~5 ms per spin on an M2 Pro: short enough to stop soon after decode. */
+    const uint32_t iters = (uint32_t)ds4_gpu_env_u64("DS4_METAL_CLOCK_HOLD_ITERS", 200000u, 1000u, 10000000u);
+    for (;;) {
+        pthread_mutex_lock(&g_clock_hold_mutex);
+        while (!g_clock_hold_stop &&
+               ds4_gpu_now_ms() - g_clock_hold_last_ms > DS4_GPU_CLOCK_HOLD_IDLE_MS) {
+            g_clock_hold_sleeping = 1;
+            pthread_cond_wait(&g_clock_hold_cond, &g_clock_hold_mutex);
+            g_clock_hold_sleeping = 0;
+        }
+        const int stop = g_clock_hold_stop;
+        pthread_mutex_unlock(&g_clock_hold_mutex);
+        if (stop) break;
+        ds4_gpu_keepalive_spin(g_clock_hold_queue, pipeline, g_clock_hold_buffer, iters, 1);
+    }
+    return NULL;
+}
+
+/* Called for each command batch the engine starts or flushes. */
+static void ds4_gpu_clock_hold_note_batch(void) {
+    if (!g_ssd_streaming_mode || g_clock_hold_failed || g_tp_keepalive_running) return;
+    pthread_mutex_lock(&g_clock_hold_mutex);
+    g_clock_hold_last_ms = ds4_gpu_now_ms();
+    if (!g_clock_hold_running) {
+        if (getenv("DS4_METAL_DISABLE_CLOCK_HOLD")) {
+            g_clock_hold_failed = 1;
+        } else {
+            g_clock_hold_queue = [g_device newCommandQueue];
+            g_clock_hold_buffer = [g_device newBufferWithLength:256u * sizeof(float)
+                                                        options:MTLResourceStorageModeShared];
+            g_clock_hold_stop = 0;
+            if (g_clock_hold_queue && g_clock_hold_buffer &&
+                pthread_create(&g_clock_hold_thread, NULL, ds4_gpu_clock_hold_thread_fn, NULL) == 0) {
+                g_clock_hold_running = 1;
+            } else {
+                g_clock_hold_failed = 1;
+                g_clock_hold_queue = nil;
+                g_clock_hold_buffer = nil;
+                fprintf(stderr, "ds4: GPU clock hold setup failed (continuing without)\n");
+            }
+        }
+    } else if (g_clock_hold_sleeping) {
+        pthread_cond_signal(&g_clock_hold_cond);
+    }
+    pthread_mutex_unlock(&g_clock_hold_mutex);
+}
+
+static void ds4_gpu_clock_hold_stop(void) {
+    if (!g_clock_hold_running) return;
+    pthread_mutex_lock(&g_clock_hold_mutex);
+    g_clock_hold_stop = 1;
+    pthread_cond_signal(&g_clock_hold_cond);
+    pthread_mutex_unlock(&g_clock_hold_mutex);
+    pthread_join(g_clock_hold_thread, NULL);
+    g_clock_hold_running = 0;
+    g_clock_hold_queue = nil;
+    g_clock_hold_buffer = nil;
 }
 
 static void *ds4_gpu_tp_service_thread(void *arg) {
@@ -12070,6 +12164,7 @@ static void qwen4_batch_release_scratch(void);
 void ds4_gpu_cleanup(void) {
     if (!g_initialized) return;
     ds4_gpu_queue_keepalive_stop_thread();
+    ds4_gpu_clock_hold_stop();
 
     @autoreleasepool {
         ds4_gpu_decode_pipeline_fast_cache_reset();
