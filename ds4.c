@@ -2549,6 +2549,11 @@ typedef struct ds4_model {
     const ds4_tensor *ngram_tensor;
     uint8_t *ngram_memory;
     uint64_t ngram_file_offset;
+
+    /* V4.1 Engram source, decided once by model_unmap_engram: NULL reads the
+     * E4M3 tables inside this GGUF, otherwise the external OMKENG01 Q4_0 store
+     * at this path (DS4_OMK_ENGRAM). Nothing else reads the variable. */
+    const char *omk_engram_path;
 } ds4_model;
 
 static uint64_t scalar_value_size(uint32_t type) {
@@ -2902,7 +2907,12 @@ static void parse_tensors(ds4_model *m, ds4_cursor *c) {
 
 /* Engram is deliberately outside the weight mapping, not merely absent from
  * a residency list. Startup warming and any future weight-view code must not
- * turn its 189 GiB of random-access rows into a resident model allocation. */
+ * turn its 189 GiB of random-access rows into a resident model allocation.
+ *
+ * Also the single owner of where Engram rows come from (m->omk_engram_path).
+ * An OMK core.gguf (omk.external_engram_q4 = true) carries no tables and needs
+ * DS4_OMK_ENGRAM; a GGUF with tables reads them, unless DS4_OMK_ENGRAM is set
+ * (Q4_0 vs E4M3 A/B on the same backbone). */
 static void model_unmap_engram(ds4_model *m) {
     ds4_str arch = {0}, encoding = {0};
     if (!model_get_string(m, "general.architecture", &arch) ||
@@ -2928,6 +2938,19 @@ static void model_unmap_engram(ds4_model *m) {
                 resident_end = t->abs_offset + t->bytes;
             if (t->bytes > m->max_tensor_bytes) m->max_tensor_bytes = t->bytes;
         }
+    }
+    const char *env = getenv("DS4_OMK_ENGRAM");
+    m->omk_engram_path = env && env[0] ? env : NULL;
+    bool external = false;
+    if (model_find_kv(m, "omk.external_engram_q4") &&
+        !model_get_bool(m, "omk.external_engram_q4", &external))
+        ds4_die("omk.external_engram_q4 must be a bool");
+    if (external) {
+        if (tables[0] || tables[1])
+            ds4_die("omk.external_engram_q4 is set but the GGUF also carries Engram tables");
+        if (!m->omk_engram_path)
+            ds4_die("this core.gguf keeps Engram outside: set DS4_OMK_ENGRAM to engram.int4.bin");
+        return;   /* nothing disk-only to unmap */
     }
     if (!tables[0] || !tables[1]) ds4_die("V4.1 GGUF is missing Engram tables");
     const uint64_t start = tables[0]->abs_offset;
@@ -7250,13 +7273,15 @@ static void config_validate_deepseek41_model(const ds4_model *m) {
     config_expect_u32_array(m, "deepseek41.engram.rows", rows, 2);
     config_expect_u32_array(m, "deepseek41.compress_ratios", g_ds4_compress_ratios,
                             DS4_N_LAYER);
-    const char *omk_engram_env = getenv("DS4_OMK_ENGRAM");
-    if (!(omk_engram_env && omk_engram_env[0])) {
-        for (uint32_t i = 0; i < 2; i++) {
-            ds4_tensor *t = required_tensorf(m, "blk.%u.engram_embd.weight", engram[i]);
-            tensor_expect_layout(t, DS4_TENSOR_I8, 2, 264, rows[i], 0);
-            if (t->abs_offset < m->size) ds4_die("Engram table is still mapped");
-        }
+    /* Tables are required unless an external store replaces them, and are
+     * checked whenever present (an A/B GGUF keeps them while reading Q4_0). */
+    for (uint32_t i = 0; i < 2; i++) {
+        ds4_tensor *t = m->omk_engram_path ?
+            tensor_by_namef(m, "blk.%u.engram_embd.weight", engram[i]) :
+            required_tensorf(m, "blk.%u.engram_embd.weight", engram[i]);
+        if (!t) continue;
+        tensor_expect_layout(t, DS4_TENSOR_I8, 2, 264, rows[i], 0);
+        if (t->abs_offset < m->size) ds4_die("Engram table is still mapped");
     }
 }
 
@@ -41645,9 +41670,7 @@ static void ds41_narrow_resident(const ds4_model *m, const ds4_weights *w);
 static void ds41_engram_warm(const ds4_model *m, const char *path, uint64_t graph_bytes) {
     static ds4_engram_warm *warm;
     static bool tried;
-    const char *omk_engram_env = getenv("DS4_OMK_ENGRAM");
-    if (tried || getenv("DS4_DISABLE_V41_ENGRAM_WARM") ||
-        (omk_engram_env && omk_engram_env[0])) return;
+    if (tried || getenv("DS4_DISABLE_V41_ENGRAM_WARM") || m->omk_engram_path) return;
     tried = true;
     const ds4_tensor *first = required_tensorf(m, "blk.%u.engram_embd.weight", 1u);
     const ds4_tensor *last = required_tensorf(m, "blk.%u.engram_embd.weight", 14u);
@@ -41705,8 +41728,8 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
         !ds41_read_array(m, "deepseek41.engram.multipliers", GGUF_VALUE_UINT64, 8,
                          g->engram.multipliers, sizeof(g->engram.multipliers)) ||
         !ds4_engram_layout_valid(&g->engram)) goto fail;
-    const char *omk_engram_path = getenv("DS4_OMK_ENGRAM");
-    if (omk_engram_path && omk_engram_path[0]) {
+    const char *omk_engram_path = m->omk_engram_path;
+    if (omk_engram_path) {
         uint64_t lru_bytes = UINT64_C(512) << 20;
         const char *lru_env = getenv("DS4_OMK_ENGRAM_LRU_MB");
         if (lru_env && lru_env[0]) {
@@ -41721,7 +41744,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     }
     for (uint32_t i = 0; i < 2; i++) {
         const uint32_t il = i ? 14u : 1u;
-        if (!(omk_engram_path && omk_engram_path[0])) {
+        if (!omk_engram_path) {
             const ds4_tensor *table = required_tensorf(m, "blk.%u.engram_embd.weight", il);
             if (!ds4_engram_table_open(&g->table[i], path, table->abs_offset, g->engram.rows[i])) goto fail;
             struct stat weights_stat, rows_stat;
