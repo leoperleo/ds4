@@ -14383,6 +14383,20 @@ static int ds4_gpu_stream_expert_pread_pool_enabled(void) {
     return !(env && strcmp(env, "0") == 0);
 }
 
+/* DS4_V41_FORECAST_STATS: time the pread pool holds a batch, and its bytes. */
+static double g_pool_stat_t0, g_pool_stat_busy_ms;
+static uint64_t g_pool_stat_bytes, g_pool_stat_bytes_pending, g_pool_stat_batches;
+static void ds4_gpu_pool_stats_print(void) {
+    if (!g_pool_stat_batches) return;
+    fprintf(stderr, "ds4: pread pool: %llu batches, busy %.1f s, %.2f GiB, %.2f GiB/s while busy\n",
+            (unsigned long long)g_pool_stat_batches, g_pool_stat_busy_ms / 1e3,
+            (double)g_pool_stat_bytes / 1073741824.0,
+            (double)g_pool_stat_bytes / 1073741824.0 / (g_pool_stat_busy_ms / 1e3));
+}
+__attribute__((constructor)) static void ds4_gpu_pool_stats_init(void) {
+    if (getenv("DS4_V41_FORECAST_STATS")) atexit(ds4_gpu_pool_stats_print);
+}
+
 static void *ds4_gpu_stream_expert_pread_pool_worker(void *arg) {
     const uint32_t worker_index = (uint32_t)(uintptr_t)arg;
     uint64_t seen_generation = 0;
@@ -14425,6 +14439,9 @@ static void *ds4_gpu_stream_expert_pread_pool_worker(void *arg) {
 
         if (g_stream_expert_pread_pool_remaining_workers > 0 &&
             --g_stream_expert_pread_pool_remaining_workers == 0) {
+            g_pool_stat_busy_ms += ds4_gpu_now_ms() - g_pool_stat_t0;
+            g_pool_stat_bytes += g_pool_stat_bytes_pending;
+            g_pool_stat_batches++;
             g_stream_expert_pread_pool_tasks = NULL;
             g_stream_expert_pread_pool_n_tasks = 0;
             g_stream_expert_pread_pool_active_workers = 0;
@@ -14512,6 +14529,9 @@ static int ds4_gpu_stream_expert_pread_pool_begin(
         return 0;
     }
 
+    g_pool_stat_t0 = ds4_gpu_now_ms();
+    g_pool_stat_bytes_pending = 0;
+    for (uint32_t i = 0; i < n_tasks; i++) g_pool_stat_bytes_pending += tasks[i].len;
     g_stream_expert_pread_pool_tasks = tasks;
     g_stream_expert_pread_pool_n_tasks = n_tasks;
     g_stream_expert_pread_pool_next_task = 0;
