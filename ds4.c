@@ -42812,6 +42812,11 @@ static void ds41_forecast_stats_note(ds41_gpu_graph *g, uint32_t il, bool foreca
     static FILE *trace = NULL;
     if (!trace && getenv("DS4_V41_ROUTE_TRACE")) trace = fopen(getenv("DS4_V41_ROUTE_TRACE"), "w");
     if (trace && ds4_gpu_tensor_read(g->selected, 0, real, sizeof(real))) {
+        if (il == 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            fprintf(trace, "T %.3f\n", (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6);
+        }
         fprintf(trace, "%u", il);
         for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) fprintf(trace, " %d", real[i]);
         fputc('\n', trace);
