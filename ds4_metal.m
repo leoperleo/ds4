@@ -17661,6 +17661,30 @@ static int ds4_gpu_stream_expert_pending_load_matches(
     return 1;
 }
 
+int ds4_gpu_dsv41_forecast_load(const ds4_gpu_stream_expert_table *table,
+                                ds4_gpu_tensor *forecast,
+                                uint32_t n_selected) {
+    static int stats = -1;
+    static uint64_t calls, busy, loads;
+    if (stats < 0) stats = getenv("DS4_V41_FORECAST_STATS") != NULL;
+    if (stats) {
+        calls++;
+        if (calls % 2000 == 0)
+            fprintf(stderr, "ds4: forecast load calls=%llu skipped_pending=%llu loads_started=%llu\n",
+                    (unsigned long long)calls, (unsigned long long)busy, (unsigned long long)loads);
+        if (g_stream_expert_pending_load.active) busy++;
+    }
+    if (!table || g_stream_expert_pending_load.active) return 1;
+    const int32_t *ids = ds4_gpu_tensor_contents(forecast);
+    if (!ids) return 1;
+    for (uint32_t i = 0; i < n_selected; i++) {
+        if (ids[i] < 0 || (uint32_t)ids[i] >= table->n_total_expert) return 1;
+    }
+    const int ok = ds4_gpu_stream_expert_cache_begin_selected_load(table, ids, n_selected);
+    if (stats && g_stream_expert_pending_load.active) loads++;
+    return ok;
+}
+
 void ds4_gpu_dsv41_hint_experts(const ds4_gpu_stream_expert_table *table,
                                  ds4_gpu_tensor *selected) {
     if (!ds4_gpu_stream_expert_readahead_enabled() || !table ||

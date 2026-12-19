@@ -41479,6 +41479,9 @@ typedef struct {
     uint64_t forecast_last_read, forecast_read_avg;
     uint32_t forecast_pos;
     bool forecast_enabled, can_stage_experts;
+    /* Set by ds41_route_one: load the forecast experts of the next layer
+     * once this layer's routed experts are encoded (ds41_moe). */
+    bool forecast_load;
 #endif
     /* Rows the unpruned sweep would run here; batched kernels that pick by
      * row count pick for these, so pruned rows match it. 0: the batch's own. */
@@ -42747,6 +42750,33 @@ static bool ds41_forecast_router(ds41_gpu_graph *g, const ds4_model *m,
 }
 #endif
 
+#ifdef __APPLE__
+/* Forecast experts are read into the expert cache (ds4_gpu_dsv41_forecast_load)
+ * instead of only hinted to the file cache, unless
+ * DS4_METAL_DISABLE_V41_FORECAST_LOAD is set. */
+static bool ds41_forecast_load_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("DS4_METAL_DISABLE_V41_FORECAST_LOAD") == NULL;
+    return on != 0;
+}
+#endif
+
+#ifdef __APPLE__
+/* How many of the 6 forecast experts (best first) are read ahead:
+ * DS4_V41_FORECAST_LOAD_N, default 4: on the M2 Pro 32 GB sweep 2/3/4/5/6
+ * gave 3.99/4.13/4.18/4.05/3.86 tok/s, the last two experts are right too
+ * rarely to pay for their reads. */
+static uint32_t ds41_forecast_load_n(void) {
+    static uint32_t n = 0;
+    if (!n) {
+        const char *e = getenv("DS4_V41_FORECAST_LOAD_N");
+        n = e ? (uint32_t)atoi(e) : 4u;
+        if (n < 1 || n > DS4_N_EXPERT_USED) n = DS4_N_EXPERT_USED;
+    }
+    return n;
+}
+#endif
+
 static uint32_t ds41_active_top_k(void) {
     const char *env = getenv("DS4_DYNAMIC_TOPK");
     if (!env || !env[0]) return DS4_N_EXPERT_USED;
@@ -42755,6 +42785,50 @@ static uint32_t ds41_active_top_k(void) {
     if (k > (unsigned long)DS4_N_EXPERT_USED) k = DS4_N_EXPERT_USED;
     return (uint32_t)k;
 }
+
+#ifdef __APPLE__
+/* DS4_V41_FORECAST_STATS=1: how many of the experts predicted for a layer at
+ * the layer before (ds41_forecast_router) the real router then picks. Reads
+ * the IDs after the route sync, so it only costs when enabled. */
+static struct { uint64_t layers, hit6, hit4; int32_t pred[DS4_MAX_EXPERT_USED]; int pred_layer; } g_ds41_fc = {
+    .pred_layer = -1 };
+
+static void ds41_forecast_stats_print(void) {
+    if (!g_ds41_fc.layers) return;
+    fprintf(stderr, "ds4: forecast stats: %llu layers, predicted experts picked: %.1f%% of 6, %.1f%% of the 4 hinted\n",
+            (unsigned long long)g_ds41_fc.layers,
+            100.0 * (double)g_ds41_fc.hit6 / (6.0 * (double)g_ds41_fc.layers),
+            100.0 * (double)g_ds41_fc.hit4 / (4.0 * (double)g_ds41_fc.layers));
+}
+
+static void ds41_forecast_stats_note(ds41_gpu_graph *g, uint32_t il, bool forecast) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        enabled = getenv("DS4_V41_FORECAST_STATS") != NULL;
+        if (enabled) atexit(ds41_forecast_stats_print);
+    }
+    if (!enabled) return;
+    int32_t real[DS4_N_EXPERT_USED];
+    if (g_ds41_fc.pred_layer == (int)il &&
+        ds4_gpu_tensor_read(g->selected, 0, real, sizeof(real))) {
+        for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++) {
+            bool picked = false;
+            for (uint32_t j = 0; j < DS4_N_EXPERT_USED; j++) picked |= g_ds41_fc.pred[i] == real[j];
+            g_ds41_fc.hit6 += picked;
+            if (i < DS4_V41_LOOKAHEAD_EXPERTS) g_ds41_fc.hit4 += picked;
+        }
+        g_ds41_fc.layers++;
+    }
+    g_ds41_fc.pred_layer = -1;
+    if (forecast && il + 1u < DS4_N_LAYER) {
+        const int32_t *ids = ds4_gpu_tensor_contents(g->forecast_ids);
+        if (ids) {
+            memcpy(g_ds41_fc.pred, ids, DS4_N_EXPERT_USED * sizeof(int32_t));
+            g_ds41_fc.pred_layer = (int)il + 1;
+        }
+    }
+}
+#endif
 
 static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
                            const ds4_layer_weights *l, uint32_t il, uint32_t token) {
@@ -42823,9 +42897,12 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
         if (!ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
                 &table, g->selected, DS4_N_EXPERT_USED)) return false;
 #ifdef __APPLE__
+        ds41_forecast_stats_note(g, il, forecast);
         /* Demand reads get first place in the SSD queue. Hint the next
          * layer while those reads and this layer's shared expert run. */
-        if (forecast) {
+        if (forecast && ds41_forecast_load_on()) {
+            g->forecast_load = true;
+        } else if (forecast) {
             const ds4_gpu_stream_expert_table next = ds41_expert_table(m, l + 1, il + 1u);
             ds4_gpu_dsv41_hint_experts(&next, g->forecast_ids);
         }
@@ -43013,8 +43090,19 @@ static bool ds41_moe_finish(ds41_gpu_graph *g, uint32_t il) {
 
 static bool ds41_moe(ds41_gpu_graph *g, const ds4_model *m,
                      const ds4_layer_weights *l, uint32_t il, uint32_t token) {
-    return ds41_route_one(g, m, l, il, token) &&
-        ds41_moe_selected(g, m, l, il, g->tp_world == 2) && ds41_moe_finish(g, il);
+    if (!ds41_route_one(g, m, l, il, token) ||
+        !ds41_moe_selected(g, m, l, il, g->tp_world == 2)) return false;
+#ifdef __APPLE__
+    /* This layer's demand reads are consumed; the SSD is free until the next
+     * route. Read the forecast experts of the next layer into the expert
+     * cache while the GPU runs this MoE and the next attention. */
+    if (g->forecast_load) {
+        g->forecast_load = false;
+        const ds4_gpu_stream_expert_table next = ds41_expert_table(m, l + 1, il + 1u);
+        if (!ds4_gpu_dsv41_forecast_load(&next, g->forecast_ids, ds41_forecast_load_n())) return false;
+    }
+#endif
+    return ds41_moe_finish(g, il);
 }
 
 static bool ds41_graph_encode_logits(ds41_gpu_graph *g, const ds4_model *m, const ds4_weights *w) {

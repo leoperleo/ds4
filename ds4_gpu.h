@@ -515,6 +515,12 @@ int ds4_gpu_stream_expert_cache_seed_selected(
         const ds4_gpu_stream_expert_table *table,
         const int32_t                     *selected_ids,
         uint32_t                           n_selected);
+/* Starts reading the forecast experts of a layer into the expert cache in the
+ * background, unless a demand load is still pending. The next demand load of
+ * that layer installs them and finds them as hits. */
+int ds4_gpu_dsv41_forecast_load(const ds4_gpu_stream_expert_table *table,
+                                ds4_gpu_tensor *forecast,
+                                uint32_t n_selected);
 int ds4_gpu_stream_expert_cache_begin_selected_load(
         const ds4_gpu_stream_expert_table *table,
         const int32_t                     *selected_ids,
