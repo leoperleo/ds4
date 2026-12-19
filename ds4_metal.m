@@ -21368,6 +21368,26 @@ int ds4_gpu_matmul_q8_0_decode_mpp_model_view_tensor(
                                              x, n_tok, true, false, false, 0, NULL);
 }
 
+/* Classic (llama.cpp-style) K-quant matvec for small batches: the kernel and
+ * its rows per simdgroup, or NULL when the type has none. The mul_mv_ext family
+ * is slower on these shapes (Q4_K on M5, Q5_K/Q6_K on M2 Pro: the Q6_K decode
+ * matvec took 4.7 ms per call). DS4_METAL_DISABLE_Q4_MV_CLASSIC and
+ * DS4_METAL_DISABLE_Q56_MV_CLASSIC switch them back to mul_mv_ext for A/B. */
+static const char *ds4_gpu_kquant_mv_classic(uint32_t weight_type, uint32_t *nr0) {
+    switch (weight_type) {
+    case DS4_METAL_TENSOR_Q4_K:
+        if (getenv("DS4_METAL_DISABLE_Q4_MV_CLASSIC")) return NULL;
+        *nr0 = 2; return "kernel_mul_mv_q4_K_dense_f32";
+    case DS4_METAL_TENSOR_Q5_K:
+        if (getenv("DS4_METAL_DISABLE_Q56_MV_CLASSIC")) return NULL;
+        *nr0 = 1; return "kernel_mul_mv_q5_K_dense_f32";
+    case DS4_METAL_TENSOR_Q6_K:
+        if (getenv("DS4_METAL_DISABLE_Q56_MV_CLASSIC")) return NULL;
+        *nr0 = 2; return "kernel_mul_mv_q6_K_dense_f32";
+    default: return NULL;
+    }
+}
+
 static const char *ds4_gpu_q4_mv_ext_name(uint32_t weight_type, int16_t r1ptg) {
     static const char *const q4_0_names[5] = {
         "kernel_mul_mv_ext_q4_0_f32_r1_1", "kernel_mul_mv_ext_q4_0_f32_r1_2",
@@ -21507,13 +21527,13 @@ static int ds4_gpu_matmul_quant_impl_tensor(
          * DenseQ4 decode shapes while this impl streams 530-650 GB/s
          * (misc/q4mv_bench.m). Falls through to ext when unavailable.
          */
-        if (weight_type == DS4_METAL_TENSOR_Q4_K &&
-            n_tok <= 8u &&
-            (in_dim % 256u) == 0 &&
-            getenv("DS4_METAL_DISABLE_Q4_MV_CLASSIC") == NULL) {
+        uint32_t classic_nr0 = 0;
+        const char *classic = n_tok <= 8u && (in_dim % 256u) == 0 ?
+            ds4_gpu_kquant_mv_classic(weight_type, &classic_nr0) : NULL;
+        if (classic) {
             const int16_t nsg = 2;
             id<MTLComputePipelineState> pipeline =
-                ds4_gpu_get_mul_mv_ext_pipeline("kernel_mul_mv_q4_K_dense_f32", nsg, 8);
+                ds4_gpu_get_mul_mv_ext_pipeline(classic, nsg, 8);
             if (pipeline) {
                 ds4_gpu_q8_0_matvec_args args = {
                     .ne00 = (int32_t)in_dim,
@@ -21532,11 +21552,11 @@ static int ds4_gpu_matmul_quant_impl_tensor(
                     .nb13 = in_dim * n_tok * sizeof(float),
                     .ne0 = (int32_t)out_dim,
                     .ne1 = (int32_t)n_tok,
-                    .nr0 = 2,
+                    .nr0 = (int32_t)classic_nr0,
                     .r2 = 1,
                     .r3 = 1,
                 };
-                const uint64_t rows_ptg = (uint64_t)nsg * 2u;
+                const uint64_t rows_ptg = (uint64_t)nsg * classic_nr0;
 
                 id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
                 [enc setComputePipelineState:pipeline];
@@ -21551,7 +21571,7 @@ static int ds4_gpu_matmul_quant_impl_tensor(
                      threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
                 ds4_gpu_end_compute_encoder(cb, enc);
 
-                if (!ds4_gpu_finish_command_buffer(cb, owned, "Q4_K classic mul_mv")) return 0;
+                if (!ds4_gpu_finish_command_buffer(cb, owned, "K-quant classic mul_mv")) return 0;
                 return 1;
             }
         }
@@ -28670,12 +28690,13 @@ int ds4_gpu_matmul_quant_kslice_tensor(
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
 
-        if (weight_type == DS4_METAL_TENSOR_Q4_K &&
-            (k_cnt % 256u) == 0 &&
-            getenv("DS4_METAL_DISABLE_Q4_MV_CLASSIC") == NULL) {
+        uint32_t classic_nr0 = 0;
+        const char *classic = (k_cnt % 256u) == 0 ?
+            ds4_gpu_kquant_mv_classic(weight_type, &classic_nr0) : NULL;
+        if (classic) {
             const int16_t nsg = 2;
             id<MTLComputePipelineState> pipeline =
-                ds4_gpu_get_mul_mv_ext_pipeline("kernel_mul_mv_q4_K_dense_f32", nsg, 8);
+                ds4_gpu_get_mul_mv_ext_pipeline(classic, nsg, 8);
             if (pipeline) {
                 ds4_gpu_q8_0_matvec_args args = {
                     .ne00 = (int32_t)k_cnt,
@@ -28694,11 +28715,11 @@ int ds4_gpu_matmul_quant_kslice_tensor(
                     .nb13 = k_cnt * sizeof(float),
                     .ne0 = (int32_t)out_dim,
                     .ne1 = 1,
-                    .nr0 = 2,
+                    .nr0 = (int32_t)classic_nr0,
                     .r2 = 1,
                     .r3 = 1,
                 };
-                const uint64_t rows_ptg = (uint64_t)nsg * 2u;
+                const uint64_t rows_ptg = (uint64_t)nsg * classic_nr0;
                 const uint64_t w_skip = (k_off / block_elems) * block_bytes;
 
                 id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
@@ -28716,7 +28737,7 @@ int ds4_gpu_matmul_quant_kslice_tensor(
                      threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
                 ds4_gpu_end_compute_encoder(cb, enc);
 
-                if (!ds4_gpu_finish_command_buffer(cb, owned, "Q4_K kslice matvec")) return 0;
+                if (!ds4_gpu_finish_command_buffer(cb, owned, "K-quant kslice matvec")) return 0;
                 return 1;
             }
         }
