@@ -1,3 +1,6 @@
+#include <time.h>
+#include <stdlib.h>
+#include <stdio.h>
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
@@ -363,8 +366,29 @@ size_t omk_engram_q4_prewarm(omk_engram_q4 *st, const char *idx_path) {
     return loaded;
 }
 
+/* DS4_V41_FORECAST_STATS: wall time spent in omk_engram_q4_read. */
+static _Atomic uint64_t g_engram_read_ns, g_engram_read_calls;
+static void engram_stats_print(void) {
+    fprintf(stderr, "ds4: engram q4 reads: %llu calls, %.1f ms total\n",
+            (unsigned long long)g_engram_read_calls, (double)g_engram_read_ns / 1e6);
+}
+__attribute__((constructor)) static void engram_stats_init(void) {
+    if (getenv("DS4_V41_FORECAST_STATS")) atexit(engram_stats_print);
+}
+static bool omk_engram_q4_read_impl(omk_engram_q4 *st, uint32_t layer,
+                                    const uint32_t *rows, size_t count, float *out);
 bool omk_engram_q4_read(omk_engram_q4 *st, uint32_t layer,
                         const uint32_t *rows, size_t count, float *out) {
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    const bool ok = omk_engram_q4_read_impl(st, layer, rows, count, out);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    atomic_fetch_add(&g_engram_read_ns, (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)));
+    atomic_fetch_add(&g_engram_read_calls, 1);
+    return ok;
+}
+static bool omk_engram_q4_read_impl(omk_engram_q4 *st, uint32_t layer,
+                                    const uint32_t *rows, size_t count, float *out) {
     if (!st || st->fd < 0 || layer >= 2u || (count && (!rows || !out))) {
         errno = EINVAL;
         return false;
