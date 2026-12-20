@@ -13751,11 +13751,19 @@ static int ds4_gpu_stream_expert_split_worthwhile(
     if (resident_mask == 0 || missing_mask == 0) return 0;
     /*
      * The split path pays an extra command stage and a second routed-expert
-     * bind.  It is worthwhile when several experts are missing and their SSD
-     * reads can be hidden by resident expert work.  With one or two misses,
-     * especially in large caches, a single unsplit routed pass is faster.
+     * bind, and hides the SSD read of the missing experts behind the resident
+     * ones.  Upstream splits from 3 misses.  On a 32 GB M2 Pro with V4.1
+     * cache-aware routing a layer misses 0.56 experts on average, so the split
+     * never ran; splitting from 1 miss gave 5.67 -> 5.83 tok/s with identical
+     * output.  DS4_METAL_STREAM_SPLIT_MIN_MISSING overrides the threshold.
      */
-    return ds4_gpu_stream_expert_popcount(missing_mask) >= 3u;
+    static int min_missing = -1;
+    if (min_missing < 0) {
+        const char *e = getenv("DS4_METAL_STREAM_SPLIT_MIN_MISSING");
+        min_missing = e && e[0] ? atoi(e) : 1;
+        if (min_missing < 1) min_missing = 1;
+    }
+    return ds4_gpu_stream_expert_popcount(missing_mask) >= (uint32_t)min_missing;
 }
 
 static void ds4_gpu_stream_expert_timing_note_selected(
