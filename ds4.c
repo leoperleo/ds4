@@ -42842,6 +42842,126 @@ static void ds41_forecast_stats_note(ds41_gpu_graph *g, uint32_t il, bool foreca
 }
 #endif
 
+#ifdef __APPLE__
+/* Cache-aware routing, DS4_V41_CACHE_ROUTE=<tau>: a selected expert that is
+ * neither in the expert cache nor being read into it is replaced by the best
+ * unselected expert that is, when that expert's biased score is within tau of
+ * the replaced one. The top DS4_V41_CACHE_ROUTE_KEEP ranks (default 2) are
+ * never replaced. Weights are renormalised over the final set as the router
+ * kernel does. This changes the model's output: it trades routing fidelity
+ * for SSD reads. */
+static float ds41_cache_route_tau(void) {
+    static int init;
+    static float tau = -1.0f;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("DS4_V41_CACHE_ROUTE");
+        if (e && e[0]) tau = (float)atof(e);
+    }
+    return tau;
+}
+
+static uint32_t ds41_cache_route_keep(void) {
+    static int keep = -1;
+    if (keep < 0) {
+        const char *e = getenv("DS4_V41_CACHE_ROUTE_KEEP");
+        keep = e ? atoi(e) : 2;
+        if (keep < 0) keep = 0;
+        if (keep > (int)DS4_N_EXPERT_USED) keep = DS4_N_EXPERT_USED;
+    }
+    return (uint32_t)keep;
+}
+
+static struct { uint64_t layers, cold_before, cold_after, swaps; double s0, s5, s6, s11; } g_ds41_cr;
+
+static void ds41_cache_route_print(void) {
+    if (!g_ds41_cr.layers) return;
+    const double n = (double)g_ds41_cr.layers;
+    fprintf(stderr, "ds4: cache route: %llu layers, cold experts per layer %.2f -> %.2f, swaps %.2f per layer, "
+                    "mean biased score rank0 %.4f rank5 %.4f rank6 %.4f rank11 %.4f\n",
+            (unsigned long long)g_ds41_cr.layers, (double)g_ds41_cr.cold_before / n,
+            (double)g_ds41_cr.cold_after / n, (double)g_ds41_cr.swaps / n,
+            g_ds41_cr.s0 / n, g_ds41_cr.s5 / n, g_ds41_cr.s6 / n, g_ds41_cr.s11 / n);
+}
+
+#define DS41_CACHE_ROUTE_POOL 16u
+
+static bool ds41_cache_route(ds41_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                             uint32_t il, const ds4_tensor *bias) {
+    static int registered;
+    if (!registered) { registered = 1; atexit(ds41_cache_route_print); }
+    const float tau = ds41_cache_route_tau();
+    const bool had_batch = ds4_gpu_commands_active() != 0;
+    if (had_batch && !ds4_gpu_end_commands()) return false;
+    float probs[DS4_N_EXPERT];
+    int32_t ids[DS4_N_EXPERT_USED];
+    if (!ds4_gpu_tensor_read(g->route_probs, 0, probs, sizeof(probs)) ||
+        !ds4_gpu_tensor_read(g->selected, 0, ids, sizeof(ids))) return false;
+    const float *b = (const float *)((const uint8_t *)m->map + bias->abs_offset);
+    /* The DS41_CACHE_ROUTE_POOL best experts by biased score, best first. */
+    uint32_t pool[DS41_CACHE_ROUTE_POOL];
+    float ps[DS41_CACHE_ROUTE_POOL];
+    uint32_t np = 0;
+    for (uint32_t e = 0; e < DS4_N_EXPERT; e++) {
+        const float sc = probs[e] + b[e];
+        if (np == DS41_CACHE_ROUTE_POOL && sc <= ps[np - 1]) continue;
+        uint32_t k = np < DS41_CACHE_ROUTE_POOL ? np++ : np - 1;
+        while (k > 0 && ps[k - 1] < sc) { pool[k] = pool[k - 1]; ps[k] = ps[k - 1]; k--; }
+        pool[k] = e; ps[k] = sc;
+    }
+    const ds4_gpu_stream_expert_table table = ds41_expert_table(m, l, il);
+    bool avail[DS41_CACHE_ROUTE_POOL], used[DS41_CACHE_ROUTE_POOL];
+    for (uint32_t i = 0; i < np; i++) {
+        avail[i] = ds4_gpu_dsv41_expert_available(&table, pool[i]) != 0;
+        used[i] = i < DS4_N_EXPERT_USED;
+    }
+    g_ds41_cr.layers++;
+    g_ds41_cr.s0 += ps[0]; g_ds41_cr.s5 += ps[5]; g_ds41_cr.s6 += ps[6]; g_ds41_cr.s11 += ps[11];
+    uint32_t final_ids[DS4_N_EXPERT_USED];
+    bool changed = false;
+    for (uint32_t r = 0; r < DS4_N_EXPERT_USED; r++) {
+        final_ids[r] = pool[r];
+        if (!avail[r]) g_ds41_cr.cold_before++;
+    }
+    /* The kernel's top six must be the pool's first six (a tie ordered
+     * differently): otherwise leave the route alone. */
+    bool same = true;
+    for (uint32_t r = 0; r < DS4_N_EXPERT_USED; r++) same &= ids[r] == (int32_t)pool[r];
+    /* Worst ranks first, so the closest substitutes go to the weakest slots. */
+    for (uint32_t r = DS4_N_EXPERT_USED; same && r-- > ds41_cache_route_keep();) {
+        if (avail[r]) continue;
+        for (uint32_t c = DS4_N_EXPERT_USED; c < np; c++) {
+            if (used[c] || !avail[c]) continue;
+            if (ps[r] - ps[c] > tau) break;   /* pool is sorted: no later one is closer */
+            used[c] = true; used[r] = false;
+            final_ids[r] = pool[c];
+            changed = true;
+            g_ds41_cr.swaps++;
+            break;
+        }
+    }
+    for (uint32_t r = 0; r < DS4_N_EXPERT_USED; r++) {
+        uint32_t k = 0;
+        while (k < np && pool[k] != final_ids[r]) k++;
+        if (k < np && !avail[k]) g_ds41_cr.cold_after++;
+    }
+    if (changed) {
+        float w[DS4_N_EXPERT_USED], total = 0.0f;
+        for (uint32_t r = 0; r < DS4_N_EXPERT_USED; r++) total += probs[final_ids[r]];
+        if (total < 6.103515625e-5f) total = 6.103515625e-5f;
+        int32_t out[DS4_N_EXPERT_USED];
+        for (uint32_t r = 0; r < DS4_N_EXPERT_USED; r++) {
+            out[r] = (int32_t)final_ids[r];
+            w[r] = probs[final_ids[r]] / total * DS4_EXPERT_WEIGHT_SCALE;
+        }
+        if (!ds4_gpu_tensor_write(g->selected, 0, out, sizeof(out)) ||
+            !ds4_gpu_tensor_write(g->route_weights, 0, w, sizeof(w))) return false;
+    }
+    if (had_batch && !ds4_gpu_begin_commands()) return false;
+    return true;
+}
+#endif
+
 static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
                            const ds4_layer_weights *l, uint32_t il, uint32_t token) {
     const uint32_t top_k = ds41_active_top_k();
@@ -42899,6 +43019,10 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
             !ds4_gpu_tensor_write(g->route_weights, 0, wts, (uint64_t)DS4_N_EXPERT_USED * sizeof(wts[0]))) return false;
         if (had_batch && !ds4_gpu_begin_commands()) return false;
     }
+#endif
+#ifdef __APPLE__
+    if (read_early && top_k == DS4_N_EXPERT_USED && ds41_cache_route_tau() >= 0.0f &&
+        !ds41_cache_route(g, m, l, il, bias)) return false;
 #endif
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
 #ifndef __APPLE__

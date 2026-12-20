@@ -17705,6 +17705,26 @@ int ds4_gpu_dsv41_forecast_load(const ds4_gpu_stream_expert_table *table,
     return ok;
 }
 
+int ds4_gpu_dsv41_expert_available(const ds4_gpu_stream_expert_table *table, uint32_t expert) {
+    if (!table || table->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        expert >= table->n_total_expert ||
+        table->n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) return 0;
+    /* A pending load of this layer is the forecast read started one layer
+     * earlier: its experts are already on their way into the cache. */
+    const ds4_gpu_stream_expert_pending_load *p = &g_stream_expert_pending_load;
+    if (p->active && p->layer == table->layer && p->model_map == table->model_map) {
+        for (uint32_t i = 0; i < p->n_selected; i++) {
+            if (p->selected_ids[i] == (int32_t)expert) return 1;
+        }
+    }
+    const uint64_t gate = table->gate_offset + (uint64_t)expert * table->gate_expert_bytes;
+    const uint64_t up = table->up_offset + (uint64_t)expert * table->gate_expert_bytes;
+    const uint64_t down = table->down_offset + (uint64_t)expert * table->down_expert_bytes;
+    return ds4_gpu_stream_expert_cache_entry_matches(&g_stream_expert_cache[table->layer][expert],
+        table->model_map, table->model_size, gate, up, down,
+        table->gate_expert_bytes, table->down_expert_bytes) ? 1 : 0;
+}
+
 void ds4_gpu_dsv41_hint_experts(const ds4_gpu_stream_expert_table *table,
                                  ds4_gpu_tensor *selected) {
     if (!ds4_gpu_stream_expert_readahead_enabled() || !table ||
